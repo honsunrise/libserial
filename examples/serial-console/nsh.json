@@ -1,0 +1,18 @@
+{
+  "name": "nsh-serial-console-example",
+  "id": "dev.nsh.serial.example.console",
+  "version": "1.0.0",
+  "build": 1,
+  "capabilities": {
+    "windows": true,
+    "application": true,
+    "fs": {
+      "write": ["/dev/pts", "/dev/tty", "${dataDir}"]
+    }
+  },
+  "dependencies": {
+    "nsh-serial": {
+      "path": "../.."
+    }
+  }
+}
