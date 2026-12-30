@@ -1,6 +1,6 @@
 # libserial
 
-Pure-Rust cross-platform serial port enumeration, configuration, and async/evented I/O, shipped with its Native Shell (`nsh` `0.11.1`) module wrapper (`nsh-serial`).
+Pure-Rust cross-platform serial port enumeration, configuration, and async/evented I/O, shipped with its Native Shell (`nsh` `0.12.0`) module wrapper (`nsh-serial`).
 
 Repository: <https://github.com/honsunrise/libserial>
 
@@ -72,7 +72,7 @@ port.close();
 
 ## Examples
 
-Complete, standalone Native Shell (`0.11.1`) TSX example applications live under [`crates/nsh-serial/examples/`](crates/nsh-serial/examples/README.md):
+Complete, standalone Native Shell (`0.12.0`) TSX example applications live under [`crates/nsh-serial/examples/`](crates/nsh-serial/examples/README.md):
 
 - [`crates/nsh-serial/examples/serial-console`](crates/nsh-serial/examples/serial-console): Interactive Serial Port Console demonstrating `Serial.listPorts`, baud-rate configuration (`9600` / `115200`), capability-gated `Serial.open`, `onData` streaming, `writeText("AT\r\n")`, graceful error formatting, and `cleanup` port teardown.
 
@@ -82,7 +82,7 @@ This repository uses [devenv](https://devenv.sh/) (native 2.x workflow) with:
 
 - Pinned Rust toolchain in `rust-toolchain.toml` (`1.99.1`, MSRV `1.97`) via `oxalica/rust-overlay`
 - Nightly `rustfmt` (`RUSTFMT`) and `taplo` for Rust and TOML formatting
-- Native Shell CLI (`nsh 0.11.1`) via [`honsunrise/nsh-nix`](https://github.com/honsunrise/nsh-nix) (plus `pkg-config` and `systemdMinimal` on Linux for the `libudev` feature)
+- Native Shell CLI (`nsh 0.12.0`) via [`honsunrise/nsh-nix`](https://github.com/honsunrise/nsh-nix) (plus `pkg-config` and `systemdMinimal` on Linux for the `libudev` feature)
 
 Enter the shell or run project commands directly (works identically in CI without direnv):
 

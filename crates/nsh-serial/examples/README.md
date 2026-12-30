@@ -1,6 +1,6 @@
 # nsh-serial Examples
 
-Standalone [Native Shell (NSH)](https://nsh.dev) (`0.11.1`) TSX applications demonstrating host serial port discovery, configuration, and async/evented I/O with `nsh-serial`.
+Standalone [Native Shell (NSH)](https://nsh.dev) (`0.12.0`) TSX applications demonstrating host serial port discovery, configuration, and async/evented I/O with `nsh-serial`.
 
 | Example | APIs Demonstrated | Capabilities |
 | --- | --- | --- |
