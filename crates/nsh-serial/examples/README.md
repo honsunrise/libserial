@@ -11,7 +11,7 @@ Standalone [Native Shell (NSH)](https://nsh.dev) (`0.11.1`) TSX applications dem
 Add `nsh-serial` to your app's `nsh.json`:
 
 ```sh
-nsh add --path /path/to/nsh-serial
+nsh add --path /path/to/libserial/crates/nsh-serial
 ```
 
 Declare `application: true` for `Serial.listPorts()` and explicit serial device paths or directory roots under `capabilities.fs.write` (glob wildcards such as `/dev/tty*` are rejected):
@@ -35,10 +35,10 @@ Declare `application: true` for `Serial.listPorts()` and explicit serial device 
 
 ## Running the Examples
 
-Launch the serial console with the NSH CLI:
+Launch the serial console with the NSH CLI from the repository root:
 
 ```sh
-devenv shell -- nsh run examples/serial-console
+devenv shell -- nsh run crates/nsh-serial/examples/serial-console
 ```
 
 ## Automated Headless Verification
@@ -46,5 +46,5 @@ devenv shell -- nsh run examples/serial-console
 The example application (`App.tsx` and `App.test.tsx`) is verified end-to-end by the integration test suite:
 
 ```sh
-devenv shell -- cargo test --locked --test examples_e2e
+devenv shell -- cargo test -p nsh-serial --test examples_e2e
 ```

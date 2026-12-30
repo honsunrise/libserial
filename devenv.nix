@@ -22,7 +22,8 @@
     # Upstream nsh-cli's `check::*` integration tests try to download TypeScript 7 from npm
     # inside the offline Nix sandbox; `doInstallCheck` still verifies `nsh --version`.
     (pkgs.nsh.override { doCheck = false; })
-  ] ++ lib.optionals pkgs.stdenv.isLinux [
+  ]
+  ++ lib.optionals pkgs.stdenv.isLinux [
     pkgs.pkg-config
     pkgs.systemdMinimal
   ];
@@ -32,9 +33,18 @@
     cd "$DEVENV_ROOT"
     taplo format --check
     cargo fmt --all -- --check
-    cargo clippy --locked --all-targets -- -D warnings
-    cargo test --locked
-    cargo clippy --locked --features libudev --all-targets -- -D warnings
-    cargo test --locked --features libudev
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p libserial --no-default-features --all-targets -- -D warnings
+    cargo clippy -p nsh-serial --no-default-features --all-targets -- -D warnings
+    cargo test --workspace
+    cargo test -p libserial --no-default-features
+    cargo test -p nsh-serial --no-default-features
+    if [ "$(uname -s)" = "Linux" ]; then
+      cargo clippy -p libserial --features libudev --all-targets -- -D warnings
+      cargo clippy -p nsh-serial --features libudev --all-targets -- -D warnings
+      cargo test -p libserial --features libudev
+      cargo test -p nsh-serial --features libudev
+    fi
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   '';
 }

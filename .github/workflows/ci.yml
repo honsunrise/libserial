@@ -42,8 +42,11 @@ jobs:
 
       - name: Check docs and package
         run: |
-          cargo doc --no-deps
-          cargo package --list
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+          cargo package -p libserial --list | tee /tmp/libserial-pkg.list
+          grep -qx 'LICENSE-APACHE' /tmp/libserial-pkg.list
+          cargo package -p nsh-serial --list | tee /tmp/nsh-serial-pkg.list
+          grep -qx 'LICENSE-APACHE' /tmp/nsh-serial-pkg.list
 
   test:
     name: test (${{ matrix.os }})
@@ -65,17 +68,24 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
 
       - name: Run Clippy
+        shell: bash
         run: |
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p libserial --no-default-features --all-targets -- -D warnings
+          cargo clippy -p nsh-serial --no-default-features --all-targets -- -D warnings
 
-      - name: Run tests
+      - name: Run tests (workspace, standalone core, and headless TSX example E2E)
+        shell: bash
         run: |
-          cargo test --locked
-          cargo test --locked --no-default-features
+          cargo test --workspace
+          cargo test -p libserial --no-default-features
+          cargo test -p nsh-serial --no-default-features
 
       - name: Run libudev checks (Linux)
         if: runner.os == 'Linux'
+        shell: bash
         run: |
-          cargo clippy --locked --features libudev --all-targets -- -D warnings
-          cargo test --locked --features libudev
+          cargo clippy -p libserial --features libudev --all-targets -- -D warnings
+          cargo clippy -p nsh-serial --features libudev --all-targets -- -D warnings
+          cargo test -p libserial --features libudev
+          cargo test -p nsh-serial --features libudev

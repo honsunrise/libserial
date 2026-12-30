@@ -1,20 +1,19 @@
-//! Core serial port discovery, validation, authorization, and thread-safe I/O primitives.
+//! Core serial port discovery, validation, and thread-safe async/evented I/O primitives.
 
 use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use nsh_core::access::FileRefusal;
-use nsh_core::element::System;
 use serialport::{DataBits, FlowControl, Parity, SerialPort as SysSerialPort, StopBits};
 use tokio::sync::{Notify, mpsc};
 
 use crate::error::SerialError;
-use crate::nsh_api::{SerialFlowControl, SerialParity, SerialPortInfo};
+use crate::types::{SerialFlowControl, SerialParity, SerialPortInfo};
 
 /// Maximum permitted read buffer size in bytes (1 MiB) for both direct reads and background readers.
 pub const MAX_READ_CHUNK_SIZE: usize = 1024 * 1024;
@@ -274,6 +273,13 @@ fn validate_timeout_range(timeout: Duration) -> Result<(), SerialError> {
     Ok(())
 }
 
+/// Validates the baud rate and timeout range of a [`ValidatedSerialConfig`] before opening a port.
+pub fn validate_open_config(config: &ValidatedSerialConfig) -> Result<(), SerialError> {
+    validate_baud_rate(config.baud_rate)?;
+    validate_timeout_range(config.timeout)?;
+    Ok(())
+}
+
 fn validate_write_len(len: usize) -> Result<u32, SerialError> {
     u32::try_from(len).map_err(|_| {
         SerialError::Range(format!(
@@ -290,8 +296,7 @@ fn checked_deadline(now: Instant, timeout: Duration) -> Result<Instant, SerialEr
 }
 
 /// Normalizes a Windows COM device identifier (`COM3`, `\\.\COM3`, `\\?\COM3`) to `\\.\COM<N>`.
-#[cfg(any(windows, test))]
-fn canonical_windows_com_name(input: &str) -> Option<String> {
+pub fn canonical_windows_com_name(input: &str) -> Option<String> {
     let stripped = input
         .strip_prefix(r"\\.\")
         .or_else(|| input.strip_prefix(r"\\?\"))
@@ -306,14 +311,6 @@ fn canonical_windows_com_name(input: &str) -> Option<String> {
     }
     digits.parse::<u32>().ok().filter(|&n| n > 0)?;
     Some(format!(r"\\.\COM{digits}"))
-}
-
-#[cfg(any(windows, test))]
-fn caps_allow_windows_com(caps: &nsh_core::access::Capabilities, canonical_device: &str) -> bool {
-    caps.fs.write.iter().any(|entry| {
-        canonical_windows_com_name(entry.trim())
-            .is_some_and(|grant| grant.eq_ignore_ascii_case(canonical_device))
-    })
 }
 
 /// Maps Win32 `CreateFileW` error codes when `serialport` collapses them to `NoDevice` or `Io(Other)`.
@@ -336,87 +333,8 @@ fn classify_windows_open_error(raw_os_error: Option<i32>, original: serialport::
     }
 }
 
-/// Authorizes serial device path access against `System` capabilities.
-///
-/// Uses `Access::authorize_file_with_paths` (rather than `System::readable_file`)
-/// so character device nodes (such as `/dev/ttyUSB0` or paths under `/dev/pts`)
-/// are permitted when covered by `capabilities.fs.write` path-root grants, while
-/// symlink escapes are rejected. On Windows, canonical `COM<N>` identifiers
-/// returned by `listPorts()` are normalized to `\\.\COM<N>` and authorized
-/// against both declared and granted `fs.write` rules.
-pub fn authorize_serial_path(path: &str, sys: &System) -> Result<PathBuf, SerialError> {
-    if path.is_empty() || path.contains('\0') {
-        return Err(SerialError::InvalidInput(
-            "serial port path must be a non-empty string without NUL bytes".to_owned(),
-        ));
-    }
-
-    #[cfg(windows)]
-    if let Some(canonical_device) = canonical_windows_com_name(path) {
-        if sys.access.is_unrestricted() {
-            return Ok(PathBuf::from(canonical_device));
-        }
-        let declared_ok = caps_allow_windows_com(&sys.access.declared, &canonical_device);
-        let granted_ok = sys
-            .access
-            .granted
-            .as_ref()
-            .is_none_or(|caps| caps_allow_windows_com(caps, &canonical_device));
-        if declared_ok && granted_ok {
-            return Ok(PathBuf::from(canonical_device));
-        }
-        return Err(SerialError::AccessDenied {
-            permission: "fs",
-            resource: path.to_owned(),
-            message: format!(
-                "nsh-serial access to '{path}' denied: device is not granted by capabilities.fs.write"
-            ),
-        });
-    }
-
-    if sys.access.is_unrestricted() {
-        return Ok(PathBuf::from(path));
-    }
-
-    let data_dir = sys.data_dir.as_deref().unwrap_or_else(|| Path::new(""));
-
-    match sys
-        .access
-        .authorize_file_with_paths(Path::new(path), data_dir, &sys.paths, true)
-    {
-        Ok(resolved) => Ok(resolved),
-        Err(FileRefusal::NotGranted(reason)) => Err(SerialError::AccessDenied {
-            permission: "fs",
-            resource: path.to_owned(),
-            message: format!(
-                "nsh-serial access to '{path}' denied: {reason} (add path to capabilities.fs.write)"
-            ),
-        }),
-        Err(FileRefusal::Invalid(reason)) => Err(SerialError::InvalidInput(reason)),
-        Err(other) => Err(SerialError::AccessDenied {
-            permission: "fs",
-            resource: path.to_owned(),
-            message: format!("nsh-serial access to '{path}' refused: {other:?}"),
-        }),
-    }
-}
-
-/// Authorizes serial port enumeration against `System` capabilities.
-pub fn authorize_list_ports(sys: &System) -> Result<(), SerialError> {
-    if sys.access.is_unrestricted() || sys.access.allows_application() {
-        return Ok(());
-    }
-    Err(SerialError::AccessDenied {
-        permission: "application",
-        resource: "serial:list".to_owned(),
-        message: "nsh-serial.listPorts() is not granted by app capabilities".to_owned(),
-    })
-}
-
 /// Enumerates available serial ports on the host OS.
-pub fn enumerate_ports(sys: &System) -> Result<Vec<SerialPortInfo>, SerialError> {
-    authorize_list_ports(sys)?;
-
+pub fn enumerate_ports() -> Result<Vec<SerialPortInfo>, SerialError> {
     // Upstream `serialport 4.10.1` panics with `.expect(...)` on Linux non-libudev builds when
     // `/sys/class/tty` is absent or unreadable (e.g. minimal chroot/container without mounted sysfs).
     // Pre-check sysfs readability and guard against TOCTOU unmounts with `catch_unwind`.
@@ -1192,11 +1110,11 @@ fn join_if_other_thread(handle: Option<JoinHandle<()>>) {
     }
 }
 
-/// Shared cancellation token observed across explicit `close()`, `stop()`, and JS callback execution.
+/// Shared cancellation token observed across explicit `close()`, `stop()`, and listener execution.
 ///
 /// Natural device EOF/HUP does not set this token, allowing receivers to drain already-queued final frames.
 #[derive(Clone)]
-pub(crate) struct CancellationToken {
+pub struct CancellationToken {
     conn_open: Arc<AtomicBool>,
     sub_cancelled: Arc<AtomicBool>,
     sub_notify: Arc<Notify>,
@@ -1204,15 +1122,18 @@ pub(crate) struct CancellationToken {
 }
 
 impl CancellationToken {
-    pub(crate) fn is_cancelled(&self) -> bool {
+    /// Returns `true` if either the subscription was stopped or the underlying connection was closed.
+    pub fn is_cancelled(&self) -> bool {
         !self.conn_open.load(Ordering::Acquire) || self.sub_cancelled.load(Ordering::Acquire)
     }
 
-    pub(crate) fn sub_notifier(&self) -> &Arc<Notify> {
+    /// Returns the notifier signaled when this subscription is stopped or evicted.
+    pub fn sub_notifier(&self) -> &Arc<Notify> {
         &self.sub_notify
     }
 
-    pub(crate) fn close_notifier(&self) -> &Arc<Notify> {
+    /// Returns the notifier signaled when the underlying connection is closed.
+    pub fn close_notifier(&self) -> &Arc<Notify> {
         &self.close_notify
     }
 }
@@ -2520,7 +2441,7 @@ impl SerialState {
                                 let thread_wake = wake.clone();
 
                                 let spawn_res = std::thread::Builder::new()
-                                    .name(format!("nsh-serial-reader:{}", self.port_name))
+                                    .name(format!("libserial-reader:{}", self.port_name))
                                     .spawn(move || {
                                         let _op_guard = op_guard;
                                         let _exit_guard = ReaderExitGuard {
@@ -3691,10 +3612,10 @@ fn reader_loop_platform(
     }
 }
 
-/// Weak, non-RAII stop handle used by JS `Stop` callbacks so discarding a JS return value does not
-/// prematurely cancel `onData` and long-lived JS owners do not retain closed `SerialState` resources.
+/// Weak, non-RAII stop handle for background reader subscriptions so discarding a caller handle
+/// does not prematurely cancel streaming and long-lived owners do not retain closed connection state.
 #[derive(Clone)]
-pub(crate) struct ReaderStopHandle {
+pub struct ReaderStopHandle {
     id: u64,
     cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
@@ -3702,7 +3623,8 @@ pub(crate) struct ReaderStopHandle {
 }
 
 impl ReaderStopHandle {
-    pub(crate) fn stop(&self) {
+    /// Cancels the associated subscription and joins the background reader if it was the last subscriber.
+    pub fn stop(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.cancel_notify.notify_waiters();
         if let Some(state) = self.state.upgrade() {
@@ -3726,7 +3648,8 @@ impl ReaderSubscription {
             .stop_subscription(self.id, &self.cancelled, &self.cancel_notify);
     }
 
-    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+    /// Returns a [`CancellationToken`] that tracks explicit subscription stop or connection close.
+    pub fn cancellation_token(&self) -> CancellationToken {
         CancellationToken {
             conn_open: self.state.open_fast.clone(),
             sub_cancelled: self.cancelled.clone(),
@@ -3735,7 +3658,8 @@ impl ReaderSubscription {
         }
     }
 
-    pub(crate) fn stop_handle(&self) -> ReaderStopHandle {
+    /// Returns a weak [`ReaderStopHandle`] that can stop this subscription without extending connection lifetime.
+    pub fn stop_handle(&self) -> ReaderStopHandle {
         ReaderStopHandle {
             id: self.id,
             cancelled: self.cancelled.clone(),
@@ -3751,26 +3675,46 @@ impl Drop for ReaderSubscription {
     }
 }
 
+/// Cloneable async I/O handle detached from `&SerialConnection` borrows for concurrent async reads and writes.
+#[derive(Clone)]
+pub struct SerialStateHandle {
+    state: Arc<SerialState>,
+}
+
+impl SerialStateHandle {
+    /// Writes all bytes in `data` to the port within the configured timeout.
+    pub async fn write_all(&self, data: Vec<u8>) -> Result<u32, SerialError> {
+        self.state.write_all(data).await
+    }
+
+    /// Reads up to `max_bytes` from the port within the configured timeout.
+    pub async fn read_chunk(&self, max_bytes: u32) -> Result<Vec<u8>, SerialError> {
+        self.state.read_chunk(max_bytes).await
+    }
+}
+
 /// Thread-safe handle around an open OS serial port.
 pub struct SerialConnection {
     state: Arc<SerialState>,
 }
 
 impl SerialConnection {
-    /// Opens `path` with an explicit [`ValidatedSerialConfig`] and `System` authorization.
-    pub fn open(path: &str, config: ValidatedSerialConfig, sys: &System) -> Result<Self, SerialError> {
-        validate_baud_rate(config.baud_rate)?;
-        validate_timeout_range(config.timeout)?;
-        let authorized_path = authorize_serial_path(path, sys)?;
-        let path_str = authorized_path
-            .to_str()
-            .ok_or_else(|| {
-                SerialError::InvalidInput("resolved serial device path contains non-UTF-8 bytes".to_owned())
-            })?
-            .to_owned();
+    /// Opens `path` with an explicit [`ValidatedSerialConfig`].
+    pub fn open(path: &str, config: ValidatedSerialConfig) -> Result<Self, SerialError> {
+        validate_open_config(&config)?;
+        if path.is_empty() || path.contains('\0') {
+            return Err(SerialError::InvalidInput(
+                "serial port path must be a non-empty string without NUL bytes".to_owned(),
+            ));
+        }
+
+        #[cfg(windows)]
+        let path_str = canonical_windows_com_name(path).unwrap_or_else(|| path.to_owned());
+        #[cfg(not(windows))]
+        let path_str = path.to_owned();
 
         #[cfg(target_os = "macos")]
-        let open_baud_rate = if is_macos_pty_path(&authorized_path) {
+        let open_baud_rate = if is_macos_pty_path(Path::new(&path_str)) {
             0
         } else {
             config.baud_rate
@@ -3852,8 +3796,11 @@ impl SerialConnection {
         })
     }
 
-    pub(crate) fn state_handle(&self) -> Arc<SerialState> {
-        Arc::clone(&self.state)
+    /// Returns a cloneable [`SerialStateHandle`] for performing async reads and writes.
+    pub fn state_handle(&self) -> SerialStateHandle {
+        SerialStateHandle {
+            state: Arc::clone(&self.state),
+        }
     }
 
     /// Returns the resolved port name/path.
@@ -3927,16 +3874,13 @@ impl Drop for SerialConnection {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::access::Capabilities;
-    use nsh_core::element::JsError;
+    use std::io;
 
-    use super::{
-        canonical_windows_com_name, caps_allow_windows_com, classify_windows_open_error, validate_write_len,
-    };
+    use super::{canonical_windows_com_name, classify_windows_open_error, validate_write_len};
     use crate::error::SerialError;
 
     #[test]
-    fn windows_com_normalization_and_grant_matching_handles_non_ascii_safely() {
+    fn windows_com_normalization_handles_non_ascii_safely() {
         assert_eq!(canonical_windows_com_name("COM3").as_deref(), Some(r"\\.\COM3"));
         assert_eq!(canonical_windows_com_name("com12").as_deref(), Some(r"\\.\COM12"));
         assert_eq!(canonical_windows_com_name(r"\\.\COM3").as_deref(), Some(r"\\.\COM3"));
@@ -3951,55 +3895,51 @@ mod tests {
         assert_eq!(canonical_windows_com_name("AB设备"), None);
         assert_eq!(canonical_windows_com_name("😀"), None);
         assert_eq!(canonical_windows_com_name(r"\\.\A串口"), None);
-
-        let mut caps = Capabilities::default();
-        caps.fs.write = vec!["A串口".to_owned(), "COM3".to_owned()];
-        assert!(caps_allow_windows_com(&caps, r"\\.\COM3"));
-        assert!(!caps_allow_windows_com(&caps, r"\\.\COM4"));
-        assert!(!caps_allow_windows_com(&caps, r"\\.\COM30"));
     }
 
     #[test]
     fn windows_open_error_classification_distinguishes_access_busy_and_not_found() {
-        let access_js: JsError = classify_windows_open_error(
+        let access_err = classify_windows_open_error(
             Some(5),
             serialport::Error::new(serialport::ErrorKind::NoDevice, "Access is denied."),
-        )
-        .into();
-        assert_eq!(access_js.code(), Some("EACCES"));
+        );
+        assert!(matches!(
+            access_err,
+            SerialError::Io(ref err) if err.kind() == io::ErrorKind::PermissionDenied
+        ));
 
-        let busy_from_other: JsError = classify_windows_open_error(
+        let busy_from_other = classify_windows_open_error(
             Some(32),
-            serialport::Error::new(
-                serialport::ErrorKind::Io(std::io::ErrorKind::Other),
-                "Sharing violation.",
-            ),
-        )
-        .into();
-        assert_eq!(busy_from_other.code(), Some("EBUSY"));
+            serialport::Error::new(serialport::ErrorKind::Io(io::ErrorKind::Other), "Sharing violation."),
+        );
+        assert!(matches!(busy_from_other, SerialError::Busy(_)));
 
-        let missing_file_js: JsError = classify_windows_open_error(
+        let missing_file = classify_windows_open_error(
             Some(2),
             serialport::Error::new(serialport::ErrorKind::NoDevice, "File not found."),
-        )
-        .into();
-        assert_eq!(missing_file_js.code(), Some("ENOENT"));
+        );
+        assert!(matches!(
+            missing_file,
+            SerialError::Io(ref err) if err.kind() == io::ErrorKind::NotFound
+        ));
 
-        let missing_path_js: JsError = classify_windows_open_error(
+        let missing_path = classify_windows_open_error(
             Some(3),
             serialport::Error::new(serialport::ErrorKind::NoDevice, "Path not found."),
-        )
-        .into();
-        assert_eq!(missing_path_js.code(), Some("ENOENT"));
+        );
+        assert!(matches!(
+            missing_path,
+            SerialError::Io(ref err) if err.kind() == io::ErrorKind::NotFound
+        ));
 
         // Unrecognized Win32 error preserves original Io(Other) rather than misreporting Busy/ENOENT.
         let other = classify_windows_open_error(
             Some(999),
-            serialport::Error::new(serialport::ErrorKind::Io(std::io::ErrorKind::Other), "Some other error"),
+            serialport::Error::new(serialport::ErrorKind::Io(io::ErrorKind::Other), "Some other error"),
         );
         assert!(matches!(
             other,
-            SerialError::Backend(ref sp) if sp.kind == serialport::ErrorKind::Io(std::io::ErrorKind::Other)
+            SerialError::Backend(ref sp) if sp.kind == serialport::ErrorKind::Io(io::ErrorKind::Other)
         ));
     }
 
@@ -4023,16 +3963,10 @@ mod tests {
         use std::task::{Context, Poll, Waker};
         use std::time::{Duration, Instant};
 
-        use nsh_core::access::{Access, TrustedPaths};
-        use nsh_core::element::{Quotas, System};
         use serialport::SerialPort as _;
 
         use super::super::{SerialConnection, ValidatedSerialConfig, test_hooks};
         use crate::error::SerialError;
-
-        fn unrestricted_sys() -> System {
-            System::new(Arc::new(Access::all()), None, TrustedPaths::default(), Quotas::default())
-        }
 
         fn test_config(timeout: Duration) -> ValidatedSerialConfig {
             ValidatedSerialConfig {
@@ -4059,10 +3993,8 @@ mod tests {
             rt.block_on(async {
                 let (mut master, slave) = serialport::TTYPort::pair().expect("create PTY pair");
                 let slave_path = slave.name().expect("slave PTY name");
-                let sys = unrestricted_sys();
-                let mut conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(200)), &sys)
-                        .expect("open PTY");
+                let mut conn = SerialConnection::open(&slave_path, test_config(Duration::from_millis(200)))
+                    .expect("open PTY");
 
                 let (entered_tx, entered_rx) = std::sync::mpsc::channel();
                 let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -4115,10 +4047,8 @@ mod tests {
             single_rt.block_on(async {
                 let (mut master, slave) = serialport::TTYPort::pair().expect("create PTY pair");
                 let slave_path = slave.name().expect("slave PTY name");
-                let sys = unrestricted_sys();
-                let mut conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(40)), &sys)
-                        .expect("open PTY");
+                let mut conn = SerialConnection::open(&slave_path, test_config(Duration::from_millis(40)))
+                    .expect("open PTY");
 
                 let (hog_entered_tx, hog_entered_rx) = std::sync::mpsc::channel();
                 let (hog_release_tx, hog_release_rx) = std::sync::mpsc::channel();
@@ -4175,10 +4105,8 @@ mod tests {
             rt.block_on(async {
                 let (mut master, slave) = serialport::TTYPort::pair().expect("create PTY pair");
                 let slave_path = slave.name().expect("slave PTY name");
-                let sys = unrestricted_sys();
-                let mut conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(400)), &sys)
-                        .expect("open PTY");
+                let mut conn = SerialConnection::open(&slave_path, test_config(Duration::from_millis(400)))
+                    .expect("open PTY");
 
                 let (read1_done_tx, read1_done_rx) = std::sync::mpsc::channel();
                 test_hooks::set_after_direct_read(move || {
@@ -4221,7 +4149,7 @@ mod tests {
 
                 conn.close();
                 let mut short_conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(20)), &sys)
+                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(20)))
                         .expect("reopen PTY");
                 let empty = short_conn
                     .read_chunk_async(16)
@@ -4244,10 +4172,8 @@ mod tests {
             rt.block_on(async {
                 let (mut master, slave) = serialport::TTYPort::pair().expect("create PTY pair");
                 let slave_path = slave.name().expect("slave PTY name");
-                let sys = unrestricted_sys();
-                let mut conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(500)), &sys)
-                        .expect("open PTY");
+                let mut conn = SerialConnection::open(&slave_path, test_config(Duration::from_millis(500)))
+                    .expect("open PTY");
 
                 let (old_rx, _kept_old_sub) = conn
                     .spawn_reader(Duration::from_millis(20), 256)
@@ -4278,7 +4204,7 @@ mod tests {
                 });
 
                 let mut cx = Context::from_waker(Waker::noop());
-                let state1 = conn.state_handle();
+                let state1 = Arc::clone(&conn.state);
                 let mut fut = Box::pin(async move { state1.read_chunk(1).await });
                 assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
 
@@ -4293,7 +4219,7 @@ mod tests {
 
                 // Spawn a new reader on another thread; it must wait for `hub` until `A` is
                 // restored to the front of `pending_read_buf`.
-                let state_for_spawn = conn.state_handle();
+                let state_for_spawn = Arc::clone(&conn.state);
                 let spawner = std::thread::spawn(move || {
                     state_for_spawn
                         .spawn_reader(Duration::from_millis(20), 256)
@@ -4324,7 +4250,7 @@ mod tests {
                 conn.close();
 
                 let mut short_conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(20)), &sys)
+                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(20)))
                         .expect("reopen PTY");
                 let empty = short_conn
                     .read_chunk_async(16)
@@ -4347,10 +4273,8 @@ mod tests {
             rt.block_on(async {
                 let (mut master, slave) = serialport::TTYPort::pair().expect("create PTY pair");
                 let slave_path = slave.name().expect("slave PTY name");
-                let sys = unrestricted_sys();
-                let mut conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(500)), &sys)
-                        .expect("open PTY");
+                let mut conn = SerialConnection::open(&slave_path, test_config(Duration::from_millis(500)))
+                    .expect("open PTY");
 
                 let (worker_paused_tx, worker_paused_rx) = std::sync::mpsc::channel();
                 let (worker_release_tx, worker_release_rx) = std::sync::mpsc::channel();
@@ -4367,7 +4291,7 @@ mod tests {
                 });
 
                 let mut cx = Context::from_waker(Waker::noop());
-                let state_for_read1 = conn.state_handle();
+                let state_for_read1 = Arc::clone(&conn.state);
                 let mut fut1 = Box::pin(async move { state_for_read1.read_chunk(1).await });
                 assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
 
@@ -4381,7 +4305,7 @@ mod tests {
 
                 // Drop fut1 on a background thread so `detach_and_stash` acquires `inner`, stashes
                 // 'A' to the front, and pauses while STILL holding `inner`.
-                let state_for_read2 = conn.state_handle();
+                let state_for_read2 = Arc::clone(&conn.state);
                 let cancel_thread = std::thread::spawn(move || {
                     drop(fut1);
                 });
@@ -4424,10 +4348,8 @@ mod tests {
             rt.block_on(async {
                 let (mut master, slave) = serialport::TTYPort::pair().expect("create PTY pair");
                 let slave_path = slave.name().expect("slave PTY name");
-                let sys = unrestricted_sys();
-                let mut conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(500)), &sys)
-                        .expect("open PTY");
+                let mut conn = SerialConnection::open(&slave_path, test_config(Duration::from_millis(500)))
+                    .expect("open PTY");
 
                 let (rx, _kept_sub) = conn
                     .spawn_reader(Duration::from_millis(20), 256)
@@ -4481,7 +4403,7 @@ mod tests {
                 drop(_kept_sub);
                 conn.close();
                 let mut short_conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(20)), &sys)
+                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(20)))
                         .expect("reopen PTY");
                 let empty = short_conn
                     .read_chunk_async(16)
@@ -4504,10 +4426,8 @@ mod tests {
             rt.block_on(async {
                 let (mut master, slave) = serialport::TTYPort::pair().expect("create PTY pair");
                 let slave_path = slave.name().expect("slave PTY name");
-                let sys = unrestricted_sys();
-                let mut conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(300)), &sys)
-                        .expect("open PTY");
+                let mut conn = SerialConnection::open(&slave_path, test_config(Duration::from_millis(300)))
+                    .expect("open PTY");
 
                 // Sub-case A: sole subscriber drops `rx` after reader passes `has_live_subscribers`
                 // and before `read()` runs; the frame read by the exiting reader must be preserved.
@@ -4618,10 +4538,8 @@ mod tests {
             rt.block_on(async {
                 let (mut master, slave) = serialport::TTYPort::pair().expect("create PTY pair");
                 let slave_path = slave.name().expect("slave PTY name");
-                let sys = unrestricted_sys();
-                let mut conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(200)), &sys)
-                        .expect("open PTY");
+                let mut conn = SerialConnection::open(&slave_path, test_config(Duration::from_millis(200)))
+                    .expect("open PTY");
 
                 // Step 1: Populate `pending_read_buf` via a cancelled/timed-out direct read.
                 let (read_entered_tx, read_entered_rx) = std::sync::mpsc::channel();
@@ -4709,10 +4627,8 @@ mod tests {
             rt.block_on(async {
                 let (mut master, slave) = serialport::TTYPort::pair().expect("create PTY pair");
                 let slave_path = slave.name().expect("slave PTY name");
-                let sys = unrestricted_sys();
-                let mut conn =
-                    SerialConnection::open(&slave_path, test_config(Duration::from_millis(200)), &sys)
-                        .expect("open PTY");
+                let mut conn = SerialConnection::open(&slave_path, test_config(Duration::from_millis(200)))
+                    .expect("open PTY");
 
                 let (_old_rx, mut old_sub) = conn
                     .spawn_reader(Duration::from_millis(20), 256)

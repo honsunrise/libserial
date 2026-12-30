@@ -1,12 +1,24 @@
-# nsh-serial
+# libserial
 
-Cross-platform serial port enumeration, configuration, and async/evented I/O for Native Shell (`nsh` `0.11.1`).
+Pure-Rust cross-platform serial port enumeration, configuration, and async/evented I/O, shipped with its Native Shell (`nsh` `0.11.1`) module wrapper (`nsh-serial`).
+
+Repository: <https://github.com/honsunrise/libserial>
+
+## Workspace Layout
+
+- Root crate (`libserial`): Pure-Rust serial port engine (`#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`) with zero dependency on `nsh-core`, `nsh-engine`, `nsh-testing`, or `nsh-js`. Uses `serialport` with `default-features = false` (pure-Rust sysfs/termios/Win32) and optional `libudev` support on Linux.
+- `crates/nsh-serial` (`nsh-serial`): Native Shell (`nshm`) module (`#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`) re-exporting `libserial` primitives and exposing `Serial` and `SerialPort` with NSH capability enforcement.
+- `crates/nsh-serial/examples/serial-console`: Standalone TSX Serial Port Console application verified headless via `nsh-testing`.
 
 ## Features
 
-- `default = ["nsh"]`
-- `nsh`: exports `Serial` and `SerialPort` under `"nsh-serial"`.
-- `libudev`: optional `serialport/libudev` support on Linux (disabled by default; default builds use pure-Rust sysfs/termios/Win32 and are recommended because default Linux enumeration inspects sysfs metadata without opening serial devices).
+- **`libserial`**:
+  - `default = []` (pure-Rust sysfs/termios/Win32 without a `libudev` C dependency)
+  - `libudev`: optional `serialport/libudev` support on Linux (disabled by default; default builds inspect sysfs metadata without opening serial devices).
+- **`nsh-serial`**:
+  - `default = ["nsh"]`
+  - `nsh`: exports `Serial` and `SerialPort` under `"nsh-serial"`.
+  - `libudev`: forwards `libserial/libudev`.
 
 ## Known Upstream Limitations (`serialport 4.10.1`)
 
@@ -14,7 +26,7 @@ Cross-platform serial port enumeration, configuration, and async/evented I/O for
 - **Windows handle inheritance on cloned handles**: Upstream `COMPort::try_clone_native()` passes `bInheritHandle = TRUE` to Win32 `DuplicateHandle`. On Windows, child processes spawned with default handle inheritance while background reads or cloned handles exist can retain the duplicated COM handle until the child exits, delaying reopen after `close()`.
 - **Unix concurrent open exclusivity (`TIOCEXCL` + `flock`)**: Upstream `TTYPort::open()` sets `TIOCEXCL` before acquiring the non-blocking exclusive `flock`, and its temporary fd `Drop` invokes `TIOCNXCL` when `flock` fails. Under concurrent opens or `CAP_SYS_ADMIN` opens against an already-open port, a failing second open can clear the kernel `TIOCEXCL` flag while leaving the primary connection's `flock` intact.
 
-## Required Capabilities
+## Required Capabilities (`nsh-serial`)
 
 - Restricted apps must grant concrete serial device paths (e.g. `"/dev/ttyUSB0"`, `"COM3"`) or directory roots (e.g. `"/dev/pts"`) in `capabilities.fs.write`. Grants use path-root containment without glob wildcards (`*` patterns are rejected by Native Shell's capability parser), and symlink escapes outside granted roots are blocked.
 - `Serial.listPorts()` requires unrestricted access or `capabilities.application: true`.
@@ -28,7 +40,24 @@ Cross-platform serial port enumeration, configuration, and async/evented I/O for
 }
 ```
 
-## Usage (TSX)
+## Usage
+
+### Pure Rust (`libserial`)
+
+```rust
+use libserial::{
+    SerialConnection, SerialFlowControl, SerialParity, enumerate_ports, validate_serial_config,
+};
+
+let ports = enumerate_ports()?;
+let config = validate_serial_config(115_200, 8, SerialParity::None, 1, SerialFlowControl::None, 1_000)?;
+let mut conn = SerialConnection::open("/dev/ttyUSB0", config)?;
+conn.write_all_async(b"AT\r\n".to_vec()).await?;
+let chunk = conn.read_chunk_async(256).await?;
+conn.close();
+```
+
+### Native Shell TSX (`nsh-serial`)
 
 ```ts
 import { Serial } from "nsh-serial";
@@ -43,9 +72,9 @@ port.close();
 
 ## Examples
 
-Complete, standalone Native Shell (`0.11.1`) TSX example applications live under [`examples/`](examples/README.md):
+Complete, standalone Native Shell (`0.11.1`) TSX example applications live under [`crates/nsh-serial/examples/`](crates/nsh-serial/examples/README.md):
 
-- [`examples/serial-console`](examples/serial-console): Interactive Serial Port Console demonstrating `Serial.listPorts`, baud-rate configuration (`9600` / `115200`), capability-gated `Serial.open`, `onData` streaming, `writeText("AT\r\n")`, graceful error formatting, and `cleanup` port teardown.
+- [`crates/nsh-serial/examples/serial-console`](crates/nsh-serial/examples/serial-console): Interactive Serial Port Console demonstrating `Serial.listPorts`, baud-rate configuration (`9600` / `115200`), capability-gated `Serial.open`, `onData` streaming, `writeText("AT\r\n")`, graceful error formatting, and `cleanup` port teardown.
 
 ## Development
 
@@ -68,12 +97,10 @@ devenv shell -- nsh --version
 devenv shell -- taplo format
 devenv shell -- cargo fmt --all
 
-# Run the full check suite (taplo, rustfmt, clippy, and tests)
+# Run the full workspace check suite
 devenv shell rust-check
 ```
 
-## Verification
+## License
 
-```bash
-nix-shell -p gcc --run "cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all-targets"
-```
+Apache-2.0

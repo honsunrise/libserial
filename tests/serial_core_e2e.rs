@@ -1,21 +1,11 @@
-//! End-to-end integration tests for `nsh-serial` using real kernel PTY pairs (`libc::openpty`),
-//! real `Serial::list_ports` enumeration, Native Shell capability enforcement, and the real
-//! `nsh-js` / `nsh-core` runtime.
+//! End-to-end pure-Rust integration tests for `libserial` using real kernel PTY pairs
+//! (`libc::openpty`) and host serial port enumeration.
 
-use std::sync::Arc;
-
-use nsh_core::access::{Access, Capabilities, TrustedPaths};
-use nsh_core::element::{Quotas, System, declarations};
-use nsh_serial::{Serial, SerialOpenOptions, SerialPort, authorize_serial_path, registry};
-
-fn build_unrestricted_system() -> System {
-    System::new(Arc::new(Access::all()), None, TrustedPaths::default(), Quotas::default())
-}
+use libserial::{SerialError, SerialFlowControl, SerialParity, enumerate_ports, validate_serial_config};
 
 #[test]
 fn list_ports_enumerates_host_cleanly() {
-    let sys = build_unrestricted_system();
-    let ports = Serial::list_ports(sys).expect("list_ports succeeds on host");
+    let ports = enumerate_ports().expect("enumerate_ports succeeds on host");
     for port in &ports {
         assert!(!port.port_name.is_empty());
         assert!(matches!(port.port_type.as_str(), "usb" | "pci" | "bluetooth" | "unknown"));
@@ -24,124 +14,17 @@ fn list_ports_enumerates_host_cleanly() {
 
 #[test]
 fn invalid_serial_parameters_are_rejected_with_range_error() {
-    let sys = build_unrestricted_system();
+    let err_bits = validate_serial_config(9600, 9, SerialParity::None, 1, SerialFlowControl::None, 1000)
+        .expect_err("data_bits=9 must fail");
+    assert!(matches!(err_bits, SerialError::Range(_)));
 
-    let err_bits = SerialPort::open(
-        "/dev/null".to_owned(),
-        SerialOpenOptions::new(9600, Some(9), None, None, None, None),
-        sys.clone(),
-    )
-    .err()
-    .expect("data_bits=9 must fail");
-    assert_eq!(err_bits.code(), Some("EINVAL"));
+    let err_stop = validate_serial_config(9600, 8, SerialParity::None, 3, SerialFlowControl::None, 1000)
+        .expect_err("stop_bits=3 must fail");
+    assert!(matches!(err_stop, SerialError::Range(_)));
 
-    let err_stop = SerialPort::open(
-        "/dev/null".to_owned(),
-        SerialOpenOptions::new(9600, Some(8), None, Some(3), None, None),
-        sys.clone(),
-    )
-    .err()
-    .expect("stop_bits=3 must fail");
-    assert_eq!(err_stop.code(), Some("EINVAL"));
-
-    let err_baud = SerialPort::open(
-        "/dev/null".to_owned(),
-        SerialOpenOptions::new(0, Some(8), None, Some(1), None, None),
-        sys,
-    )
-    .err()
-    .expect("baud_rate=0 must fail");
-    assert_eq!(err_baud.code(), Some("EINVAL"));
-}
-
-#[test]
-fn typescript_declarations_contain_serial_api() {
-    let reg = registry();
-    let decls = declarations(&reg, &[]);
-    #[cfg(feature = "nsh")]
-    {
-        assert!(decls.contains("Serial"), "missing Serial in declarations:\n{decls}");
-        assert!(decls.contains("SerialPort"), "missing SerialPort in declarations:\n{decls}");
-        assert!(
-            decls.contains("SerialOpenOptions"),
-            "missing SerialOpenOptions in declarations:\n{decls}"
-        );
-        assert!(
-            decls.contains("onData(listener: (value: Uint8Array) => void): () => void"),
-            "unexpected onData signature in declarations:\n{decls}"
-        );
-        assert!(decls.contains("dataBits"), "missing dataBits in declarations:\n{decls}");
-    }
-    #[cfg(not(feature = "nsh"))]
-    {
-        assert!(
-            !decls.contains("Serial"),
-            "nsh feature disabled must not export Serial:\n{decls}"
-        );
-        assert!(
-            !decls.contains("SerialPort"),
-            "nsh feature disabled must not export SerialPort:\n{decls}"
-        );
-    }
-}
-
-fn extract_readme_json_block(markdown: &str) -> String {
-    let mut lines = markdown.lines();
-    let mut in_json_fence = false;
-    let mut block = Vec::new();
-    for line in &mut lines {
-        let trimmed = line.trim();
-        if !in_json_fence {
-            if trimmed == "```json" {
-                in_json_fence = true;
-            }
-        } else if trimmed == "```" {
-            return block.join("\n");
-        } else {
-            block.push(line);
-        }
-    }
-    panic!("README must include a fenced ```json capabilities example");
-}
-
-#[test]
-fn readme_capability_example_parses_and_rejects_globs() {
-    let readme = include_str!("../README.md");
-    let readme_lf = readme.replace("\r\n", "\n");
-    let readme_crlf = readme_lf.replace('\n', "\r\n");
-
-    let json_lf = extract_readme_json_block(&readme_lf);
-    let json_crlf = extract_readme_json_block(&readme_crlf);
-    assert_eq!(json_lf, json_crlf, "CRLF and LF extraction must match");
-
-    let parsed: serde_json::Value = serde_json::from_str(&json_lf).expect("valid README JSON");
-    let caps = Capabilities::from_json(&parsed).expect("README capabilities example must parse cleanly");
-    assert!(caps.application);
-    assert!(caps.fs.write.iter().any(|p| p == "/dev/ttyUSB0"));
-    assert!(caps.fs.write.iter().any(|p| p == "/dev/pts"));
-
-    // Verify Native Shell rejects wildcard globs like /dev/tty* or /dev/pts/*.
-    for glob in ["/dev/tty*", "/dev/pts/*"] {
-        let bad = serde_json::json!({ "fs": { "write": [glob] } });
-        assert!(
-            Capabilities::from_json(&bad).is_err(),
-            "wildcard pattern `{glob}` must be rejected by Capabilities::from_json"
-        );
-    }
-
-    // Verify non-ASCII path inputs never panic in authorize_serial_path on any OS.
-    let restricted_sys = System::new(
-        Arc::new(Access {
-            declared: caps,
-            granted: None,
-        }),
-        None,
-        TrustedPaths::default(),
-        Quotas::default(),
-    );
-    for input in ["A串口", "AB设备", "😀"] {
-        let _ = authorize_serial_path(input, &restricted_sys);
-    }
+    let err_baud = validate_serial_config(0, 8, SerialParity::None, 1, SerialFlowControl::None, 1000)
+        .expect_err("baud_rate=0 must fail");
+    assert!(matches!(err_baud, SerialError::Range(_)));
 }
 
 #[cfg(unix)]
@@ -150,35 +33,17 @@ mod unix_pty_tests {
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::path::Path;
     use std::pin::pin;
     use std::sync::{Arc, RwLock, RwLockReadGuard};
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
-    use nsh_core::access::{Access, Capabilities, TrustedPaths};
-    use nsh_core::element::{Quotas, System, codes};
-    use nsh_serial::{
-        MAX_READ_CHUNK_SIZE, MAX_SUBSCRIBER_QUEUED_CHUNKS, Serial, SerialConnection, SerialError,
-        SerialFlowControl, SerialOpenOptions, SerialParity, SerialPort, ValidatedSerialConfig,
+    #[cfg(target_os = "linux")]
+    use libserial::enumerate_ports;
+    use libserial::{
+        MAX_READ_CHUNK_SIZE, MAX_SUBSCRIBER_QUEUED_CHUNKS, ReaderSubscription, SerialConnection, SerialError,
+        ValidatedSerialConfig,
     };
-
-    use super::build_unrestricted_system;
-
-    fn build_fs_restricted_system(data_dir: &Path, write_roots: Vec<String>) -> System {
-        let mut caps = Capabilities::default();
-        caps.fs.write = write_roots;
-        let access = Access {
-            declared: caps,
-            granted: None,
-        };
-        System::new(
-            Arc::new(access),
-            Some(data_dir.to_path_buf()),
-            TrustedPaths::default(),
-            Quotas::default(),
-        )
-    }
 
     /// Prevents subprocess-spawning tests from `vfork`/`exec`ing while in-process tests hold
     /// `flock`-locked PTY descriptors (which are inherited briefly between `vfork` and `execve`).
@@ -292,22 +157,6 @@ mod unix_pty_tests {
         }
     }
 
-    fn open_pty_port(slave_path: &str, timeout_ms: u32, sys: System) -> SerialPort {
-        SerialPort::open(
-            slave_path.to_owned(),
-            SerialOpenOptions::new(
-                115_200,
-                Some(8),
-                Some(SerialParity::None),
-                Some(1),
-                Some(SerialFlowControl::None),
-                Some(timeout_ms),
-            ),
-            sys,
-        )
-        .expect("open PTY slave via public SerialPort::open")
-    }
-
     fn pty_test_config(timeout: Duration) -> ValidatedSerialConfig {
         ValidatedSerialConfig {
             baud_rate: 115_200,
@@ -319,8 +168,8 @@ mod unix_pty_tests {
         }
     }
 
-    fn open_pty_connection(slave_path: &str, timeout: Duration, sys: &System) -> SerialConnection {
-        SerialConnection::open(slave_path, pty_test_config(timeout), sys)
+    fn open_pty_connection(slave_path: &str, timeout: Duration) -> SerialConnection {
+        SerialConnection::open(slave_path, pty_test_config(timeout))
             .expect("open PTY slave via SerialConnection::open")
     }
 
@@ -341,16 +190,14 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn real_kernel_pty_loopback_write_read_and_on_data_stream() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut port = open_pty_port(&pty.slave_path, 500, sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500));
 
-        assert!(port.is_open());
-        assert_eq!(port.port_name(), pty.slave_path);
+        assert!(conn.is_open());
+        assert_eq!(conn.port_name(), pty.slave_path);
 
-        // 1. Write from SerialPort -> verify exact bytes arrive on PTY master fd.
+        // 1. Write from SerialConnection -> verify exact bytes arrive on PTY master fd.
         let outbound = b"AT+PING\r\n\x01\x02\xfe\xff".to_vec();
-        let written = port
-            .connection()
+        let written = conn
             .write_all_async(outbound.clone())
             .await
             .expect("write to PTY slave");
@@ -368,9 +215,8 @@ mod unix_pty_tests {
         .expect("read_exact from PTY master");
         assert_eq!(received_on_master, outbound);
 
-        // 2. Write from PTY master -> verify exact framing via spawn_reader (onData channel).
-        let (mut rx, mut subscription) = port
-            .connection_mut()
+        // 2. Write from PTY master -> verify exact framing via spawn_reader.
+        let (mut rx, mut subscription) = conn
             .spawn_reader(Duration::from_millis(20), 1024)
             .expect("spawn serial reader thread");
 
@@ -391,11 +237,7 @@ mod unix_pty_tests {
 
         let mut direct_collected = Vec::new();
         for _ in 0..10 {
-            let chunk = port
-                .connection()
-                .read_chunk_async(64)
-                .await
-                .expect("direct read_chunk_async");
+            let chunk = conn.read_chunk_async(64).await.expect("direct read_chunk_async");
             direct_collected.extend_from_slice(&chunk);
             if direct_collected.len() >= direct_payload.len() {
                 break;
@@ -404,95 +246,19 @@ mod unix_pty_tests {
         assert_eq!(direct_collected, direct_payload);
 
         // Close cleanly and verify closed state rejects subsequent I/O.
-        port.close();
-        assert!(!port.is_open());
-        let closed_err = port
-            .connection()
+        conn.close();
+        assert!(!conn.is_open());
+        let closed_err = conn
             .write_all_async(b"after-close".to_vec())
             .await
             .expect_err("writing to closed port must fail");
         assert!(matches!(closed_err, SerialError::Closed(_)));
     }
 
-    #[test]
-    fn capability_authorization_enforces_fs_write_and_symlink_containment() {
-        let pty = create_kernel_pty();
-        let tmp = tempfile::tempdir().expect("create tempdir");
-
-        // 1. Restricted fs.write covering only tempdir must deny the PTY slave path.
-        let denied_sys = build_fs_restricted_system(tmp.path(), vec!["${dataDir}".to_owned()]);
-        let err = SerialPort::open(
-            pty.slave_path.clone(),
-            SerialOpenOptions::new(9600, None, None, None, None, Some(200)),
-            denied_sys.clone(),
-        )
-        .err()
-        .expect("ungranted PTY path must be rejected");
-        assert_eq!(err.code(), Some(codes::ACCESS_DENIED));
-
-        // 2. Symlink inside granted tempdir pointing to PTY device outside root must be denied.
-        let link_path = tmp.path().join("escaped-tty");
-        std::os::unix::fs::symlink(&pty.slave_path, &link_path).expect("create symlink");
-        let escape_err = SerialPort::open(
-            link_path.to_string_lossy().into_owned(),
-            SerialOpenOptions::new(9600, None, None, None, None, Some(200)),
-            denied_sys.clone(),
-        )
-        .err()
-        .expect("symlink escape must be rejected");
-        assert_eq!(escape_err.code(), Some(codes::ACCESS_DENIED));
-
-        // 3. Empty capabilities deny list_ports.
-        let list_err = Serial::list_ports(denied_sys).expect_err("list_ports denied without grant");
-        assert_eq!(list_err.code(), Some(codes::ACCESS_DENIED));
-
-        // 4. Restricted fs.write explicitly granting the actual PTY parent directory permits opening.
-        let slave_parent = Path::new(&pty.slave_path)
-            .parent()
-            .expect("PTY slave parent directory")
-            .to_string_lossy()
-            .into_owned();
-        let dir_caps = Capabilities::from_json(&serde_json::json!({
-            "fs": { "write": [slave_parent] }
-        }))
-        .expect("parse directory-root capabilities");
-        let dir_sys = System::new(
-            Arc::new(Access {
-                declared: dir_caps,
-                granted: None,
-            }),
-            Some(tmp.path().to_path_buf()),
-            TrustedPaths::default(),
-            Quotas::default(),
-        );
-        let mut port = open_pty_port(&pty.slave_path, 200, dir_sys);
-        assert!(port.is_open());
-        port.close();
-
-        // 5. Exact device-path grant parsed via Capabilities::from_json also permits opening.
-        let exact_caps = Capabilities::from_json(&serde_json::json!({
-            "fs": { "write": [pty.slave_path] }
-        }))
-        .expect("parse exact-device capabilities");
-        let exact_sys = System::new(
-            Arc::new(Access {
-                declared: exact_caps,
-                granted: None,
-            }),
-            Some(tmp.path().to_path_buf()),
-            TrustedPaths::default(),
-            Quotas::default(),
-        );
-        let mut exact_port = open_pty_port(&pty.slave_path, 200, exact_sys);
-        assert!(exact_port.is_open());
-        exact_port.close();
-    }
-
     #[tokio::test]
     async fn timeout_empty_read_and_repeated_reader_stop_prunes_handles() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(15), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(15));
 
         // Empty read on timeout/WouldBlock returns Ok(vec![]).
         let empty = conn
@@ -529,8 +295,7 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn multi_subscriber_fanout_bounded_stop_and_busy_direct_read() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
 
         let (mut rx1, mut sub1) = conn
             .spawn_reader(Duration::from_secs(2), 1024)
@@ -607,8 +372,7 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn dropping_rx_without_stop_terminates_reader_before_direct_read() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500));
 
         for round in 0u8..8 {
             let (rx, _kept_sub) = conn
@@ -660,8 +424,7 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn multi_subscriber_respects_per_subscriber_chunk_size_bounds() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500));
 
         let (mut small_rx, mut small_sub) = conn
             .spawn_reader(Duration::from_millis(15), 1)
@@ -725,8 +488,7 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn bounded_subscriber_overflow_closes_slow_subscriber_without_blocking_healthy_one() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500));
 
         // Sub-case A: single bulk write. Slow subscriber has read_chunk_size=4 so even if the OS
         // coalesces everything into a single read(), splitting into 4-byte chunks guarantees
@@ -817,8 +579,7 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn posix_write_respects_timeout_on_full_pty_buffer() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(100), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(100));
 
         // Do NOT read from master so the kernel PTY output buffer fills completely.
         let payload = vec![0x5au8; 1024 * 1024];
@@ -883,8 +644,7 @@ mod unix_pty_tests {
             {
                 let mut pty = create_kernel_pty();
                 set_fd_nonblocking(pty.master.as_raw_fd());
-                let sys = build_unrestricted_system();
-                let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500), &sys);
+                let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500));
 
                 let (entered_tx, entered_rx) = std::sync::mpsc::channel();
                 let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -922,8 +682,7 @@ mod unix_pty_tests {
             // Part B: Cancelled queued read must not consume bytes intended for a later read.
             {
                 let mut pty = create_kernel_pty();
-                let sys = build_unrestricted_system();
-                let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500), &sys);
+                let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500));
 
                 let (entered_tx, entered_rx) = std::sync::mpsc::channel();
                 let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -965,8 +724,7 @@ mod unix_pty_tests {
             {
                 let mut pty = create_kernel_pty();
                 set_fd_nonblocking(pty.master.as_raw_fd());
-                let sys = build_unrestricted_system();
-                let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(50), &sys);
+                let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(50));
 
                 let (entered_tx, entered_rx) = std::sync::mpsc::channel();
                 let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1048,8 +806,7 @@ mod unix_pty_tests {
             {
                 let mut pty = create_kernel_pty();
                 set_fd_nonblocking(pty.master.as_raw_fd());
-                let sys = build_unrestricted_system();
-                let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(50), &sys);
+                let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(50));
 
                 let (entered_tx, entered_rx) = std::sync::mpsc::channel();
                 let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1170,8 +927,7 @@ mod unix_pty_tests {
             {
                 let mut pty = create_kernel_pty();
                 set_fd_nonblocking(pty.master.as_raw_fd());
-                let sys = build_unrestricted_system();
-                let mut conn = open_pty_connection(&pty.slave_path, Duration::ZERO, &sys);
+                let mut conn = open_pty_connection(&pty.slave_path, Duration::ZERO);
 
                 let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
                 let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1243,8 +999,7 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn close_joins_reader_and_allows_immediate_reopen_while_subscription_alive() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(500));
 
         let (mut rx, _kept_subscription) = conn
             .spawn_reader(Duration::from_secs(2), 256)
@@ -1269,7 +1024,7 @@ mod unix_pty_tests {
         );
         assert!(!conn.is_open());
 
-        let mut reopened = open_pty_connection(&pty.slave_path, Duration::from_millis(500), &sys);
+        let mut reopened = open_pty_connection(&pty.slave_path, Duration::from_millis(500));
         assert!(reopened.is_open());
 
         let fresh = b"AFTER_REOPEN".to_vec();
@@ -1297,8 +1052,7 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn active_reader_count_becomes_zero_after_master_eof_without_stop() {
         let pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(50), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(50));
 
         let (mut rx, _kept_sub) = conn
             .spawn_reader(Duration::from_millis(50), 256)
@@ -1319,8 +1073,7 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn spawn_reader_validates_read_chunk_size_bounds_synchronously() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
 
         for invalid in [0usize, MAX_READ_CHUNK_SIZE + 1, usize::MAX] {
             let err = conn
@@ -1354,42 +1107,38 @@ mod unix_pty_tests {
     }
 
     #[test]
-    fn double_open_returns_ebusy_and_missing_path_returns_enoent() {
+    fn double_open_returns_busy_and_missing_path_returns_not_found() {
         let pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
 
-        let mut first = open_pty_port(&pty.slave_path, 200, sys.clone());
+        let mut first = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
         assert!(first.is_open());
 
-        let busy_err = SerialPort::open(
-            pty.slave_path.clone(),
-            SerialOpenOptions::new(115_200, Some(8), None, Some(1), None, Some(200)),
-            sys.clone(),
-        )
-        .err()
-        .expect("second open of exclusive PTY must fail");
-        assert_eq!(busy_err.code(), Some("EBUSY"));
+        let busy_err = SerialConnection::open(&pty.slave_path, pty_test_config(Duration::from_millis(200)))
+            .err()
+            .expect("second open of exclusive PTY must fail");
+        assert!(matches!(busy_err, SerialError::Busy(_)));
 
         first.close();
 
-        let mut reopened = open_pty_port(&pty.slave_path, 200, sys.clone());
+        let mut reopened = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
         assert!(reopened.is_open());
         reopened.close();
 
-        let missing_err = SerialPort::open(
-            "/dev/nsh-serial-nonexistent-device-999999".to_owned(),
-            SerialOpenOptions::new(115_200, Some(8), None, Some(1), None, Some(200)),
-            sys,
+        let missing_err = SerialConnection::open(
+            "/dev/libserial-nonexistent-device-999999",
+            pty_test_config(Duration::from_millis(200)),
         )
         .err()
         .expect("missing device path must fail");
-        assert_eq!(missing_err.code(), Some("ENOENT"));
+        assert!(matches!(
+            missing_err,
+            SerialError::Backend(ref err) if err.kind == serialport::ErrorKind::Io(std::io::ErrorKind::NotFound)
+        ));
     }
 
     #[tokio::test]
     async fn rust_serial_connection_open_rejects_zero_baud_and_accepts_valid_bauds_on_pty() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
 
         let zero_cfg = ValidatedSerialConfig {
             baud_rate: 0,
@@ -1399,7 +1148,7 @@ mod unix_pty_tests {
             flow_control: serialport::FlowControl::None,
             timeout: Duration::from_millis(200),
         };
-        let err = SerialConnection::open(&pty.slave_path, zero_cfg, &sys)
+        let err = SerialConnection::open(&pty.slave_path, zero_cfg)
             .err()
             .expect("SerialConnection::open must reject baud_rate == 0");
         assert!(
@@ -1416,7 +1165,7 @@ mod unix_pty_tests {
                 flow_control: serialport::FlowControl::None,
                 timeout: Duration::from_millis(200),
             };
-            let mut conn = SerialConnection::open(&pty.slave_path, cfg, &sys)
+            let mut conn = SerialConnection::open(&pty.slave_path, cfg)
                 .unwrap_or_else(|err| panic!("open PTY at {baud} baud failed: {err:?}"));
 
             let tx_msg = format!("TX_BAUD_{baud}").into_bytes();
@@ -1449,7 +1198,7 @@ mod unix_pty_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::task::{Context, Poll, Wake, Waker};
 
-        const SUBPROCESS_ENV: &str = "NSH_SERIAL_REENTRANT_WAKER_SUBPROCESS";
+        const SUBPROCESS_ENV: &str = "LIBSERIAL_REENTRANT_WAKER_SUBPROCESS";
         if std::env::var_os(SUBPROCESS_ENV).is_none() {
             let _exclusive = IN_PROCESS_PTY_LOCK.write().unwrap_or_else(|err| err.into_inner());
             let exe = std::env::current_exe().expect("locate test binary");
@@ -1479,7 +1228,7 @@ mod unix_pty_tests {
         }
 
         struct StopOnWake {
-            sub: Mutex<Option<nsh_serial::ReaderSubscription>>,
+            sub: Mutex<Option<ReaderSubscription>>,
             woke: AtomicBool,
         }
 
@@ -1492,13 +1241,11 @@ mod unix_pty_tests {
             }
         }
 
-        let sys = build_unrestricted_system();
-
         // Sub-case A: incoming byte triggers `try_send()` -> synchronous `StopOnWake::wake()`
         // calls `sub.stop()` on the reader thread without deadlocking `hub`.
         {
             let mut pty = create_kernel_pty();
-            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
             let (mut rx, sub) = conn
                 .spawn_reader(Duration::from_millis(20), 256)
                 .expect("spawn reader for send-wake");
@@ -1526,7 +1273,7 @@ mod unix_pty_tests {
             assert_eq!(conn.active_reader_count(), 0);
             conn.close();
 
-            let mut reopened = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+            let mut reopened = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
             assert!(reopened.is_open());
             reopened.close();
         }
@@ -1535,7 +1282,7 @@ mod unix_pty_tests {
         // `StopOnWake::wake()` calls `sub.stop()` without deadlocking `close()`.
         {
             let pty = create_kernel_pty();
-            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
             let (mut rx, sub) = conn
                 .spawn_reader(Duration::from_millis(20), 256)
                 .expect("spawn reader for close-wake");
@@ -1552,7 +1299,7 @@ mod unix_pty_tests {
             assert!(state.woke.load(Ordering::Acquire), "close-triggered waker never fired");
             assert!(!conn.is_open());
 
-            let mut reopened = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+            let mut reopened = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
             assert!(reopened.is_open());
             reopened.close();
         }
@@ -1572,11 +1319,7 @@ mod unix_pty_tests {
             }
 
             let mut pty = create_kernel_pty();
-            let conn = Arc::new(Mutex::new(open_pty_connection(
-                &pty.slave_path,
-                Duration::from_millis(200),
-                &sys,
-            )));
+            let conn = Arc::new(Mutex::new(open_pty_connection(&pty.slave_path, Duration::from_millis(200))));
             let (mut rx, _sub) = conn
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1604,11 +1347,7 @@ mod unix_pty_tests {
             // Once reader thread finishes unwinding its InFlightOpGuard, PTY can be reopened cleanly.
             let deadline = Instant::now() + Duration::from_secs(2);
             let mut reopened = loop {
-                match SerialConnection::open(
-                    &pty.slave_path,
-                    pty_test_config(Duration::from_millis(200)),
-                    &sys,
-                ) {
+                match SerialConnection::open(&pty.slave_path, pty_test_config(Duration::from_millis(200))) {
                     Ok(port) => break port,
                     Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
                     Err(err) => panic!("failed to reopen PTY after CloseOnWake: {err:?}"),
@@ -1634,7 +1373,7 @@ mod unix_pty_tests {
             }
 
             let mut pty = create_kernel_pty();
-            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
             let (mut rx, _sub) = conn
                 .spawn_reader(Duration::from_millis(20), 256)
                 .expect("spawn reader for DropConnOnWake");
@@ -1658,11 +1397,7 @@ mod unix_pty_tests {
 
             let deadline = Instant::now() + Duration::from_secs(2);
             let mut reopened = loop {
-                match SerialConnection::open(
-                    &pty.slave_path,
-                    pty_test_config(Duration::from_millis(200)),
-                    &sys,
-                ) {
+                match SerialConnection::open(&pty.slave_path, pty_test_config(Duration::from_millis(200))) {
                     Ok(port) => break port,
                     Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
                     Err(err) => panic!("failed to reopen PTY after DropConnOnWake: {err:?}"),
@@ -1677,7 +1412,7 @@ mod unix_pty_tests {
         // and caller thread can subsequently spawn a new reader receiving fresh frames in order.
         {
             struct StopAndRespawnOnWake {
-                sub: Mutex<Option<nsh_serial::ReaderSubscription>>,
+                sub: Mutex<Option<ReaderSubscription>>,
                 conn: Arc<Mutex<SerialConnection>>,
                 respawn_was_busy: AtomicBool,
                 woke: AtomicBool,
@@ -1700,11 +1435,7 @@ mod unix_pty_tests {
             }
 
             let mut pty = create_kernel_pty();
-            let conn = Arc::new(Mutex::new(open_pty_connection(
-                &pty.slave_path,
-                Duration::from_millis(200),
-                &sys,
-            )));
+            let conn = Arc::new(Mutex::new(open_pty_connection(&pty.slave_path, Duration::from_millis(200))));
             let (mut rx, sub) = conn
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1768,7 +1499,7 @@ mod unix_pty_tests {
         // multi-byte OS read while the large-chunk subscriber (`chunk_size = 4096`) receives all bytes.
         {
             let mut pty = create_kernel_pty();
-            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
 
             let (mut small_rx, small_sub) = conn
                 .spawn_reader(Duration::from_millis(20), 1)
@@ -1842,7 +1573,7 @@ mod unix_pty_tests {
         // while keeping a full-frame subscriber alive delivers all bytes without duplicating them.
         {
             struct StopAllOnWake {
-                subs: Mutex<Vec<nsh_serial::ReaderSubscription>>,
+                subs: Mutex<Vec<ReaderSubscription>>,
                 woke: AtomicBool,
             }
             impl Wake for StopAllOnWake {
@@ -1862,7 +1593,7 @@ mod unix_pty_tests {
 
             rt.block_on(async {
                 let mut pty = create_kernel_pty();
-                let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+                let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
 
                 let (mut small_rx, small_sub) = conn
                     .spawn_reader(Duration::from_millis(20), 1)
@@ -1953,75 +1684,10 @@ mod unix_pty_tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn non_utf8_symlink_target_is_rejected_with_einval_while_utf8_pty_opens() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let target_path = dir.path().join(OsStr::from_bytes(b"tty_\xff_nonutf8"));
-        std::fs::write(&target_path, b"").expect("create non-utf8 file");
-
-        let link_path = dir.path().join("utf8_serial_link");
-        std::os::unix::fs::symlink(&target_path, &link_path).expect("create utf8 symlink to non-utf8 target");
-        let link_str = link_path.to_str().expect("symlink path is valid utf8").to_owned();
-
-        let dir_str = dir.path().to_str().expect("tempdir path is utf8").to_owned();
-        let restricted_sys = System::new(
-            Arc::new(Access {
-                declared: Capabilities::from_json(&serde_json::json!({
-                    "fs": { "write": [dir_str] }
-                }))
-                .expect("valid dir capability"),
-                granted: None,
-            }),
-            None,
-            TrustedPaths::default(),
-            Quotas::default(),
-        );
-
-        let err =
-            SerialConnection::open(&link_str, pty_test_config(Duration::from_millis(100)), &restricted_sys)
-                .err()
-                .expect("non-UTF-8 canonical target must be rejected");
-        assert!(
-            matches!(err, SerialError::InvalidInput(_)),
-            "expected SerialError::InvalidInput, got {err:?}"
-        );
-
-        let js_err = SerialPort::open(
-            link_str,
-            SerialOpenOptions::new(115_200, Some(8), None, Some(1), None, Some(100)),
-            restricted_sys,
-        )
-        .err()
-        .expect("SerialPort::open must reject non-UTF-8 canonical target");
-        assert_eq!(js_err.code(), Some("EINVAL"));
-
-        // Control: authorized UTF-8 PTY still opens cleanly.
-        let pty = create_kernel_pty();
-        let pty_sys = System::new(
-            Arc::new(Access {
-                declared: Capabilities::from_json(&serde_json::json!({
-                    "fs": { "write": [pty.slave_path.clone()] }
-                }))
-                .expect("valid PTY capability"),
-                granted: None,
-            }),
-            None,
-            TrustedPaths::default(),
-            Quotas::default(),
-        );
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &pty_sys);
-        assert!(conn.is_open());
-        conn.close();
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn cancelled_and_timed_out_queued_writes_release_large_payload_memory_immediately() {
-        const SUBPROCESS_ENV: &str = "NSH_SERIAL_QUEUED_WRITE_MEM_SUBPROCESS";
+        const SUBPROCESS_ENV: &str = "LIBSERIAL_QUEUED_WRITE_MEM_SUBPROCESS";
         if std::env::var_os(SUBPROCESS_ENV).is_none() {
             let _exclusive = IN_PROCESS_PTY_LOCK.write().unwrap_or_else(|err| err.into_inner());
             let exe = std::env::current_exe().expect("locate test binary");
@@ -2050,8 +1716,7 @@ mod unix_pty_tests {
         rt.block_on(async {
             let mut pty = create_kernel_pty();
             set_fd_nonblocking(pty.master.as_raw_fd());
-            let sys = build_unrestricted_system();
-            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(15), &sys);
+            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(15));
 
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -2143,8 +1808,7 @@ mod unix_pty_tests {
 
         let mut pty = create_kernel_pty();
         set_fd_nonblocking(pty.master.as_raw_fd());
-        let sys = build_unrestricted_system();
-        let conn = Arc::new(open_pty_connection(&pty.slave_path, Duration::from_millis(50), &sys));
+        let conn = Arc::new(open_pty_connection(&pty.slave_path, Duration::from_millis(50)));
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -2218,10 +1882,9 @@ mod unix_pty_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_enumerate_ports_handles_missing_sysfs_without_panic() {
-        const SUBPROCESS_ENV: &str = "NSH_SERIAL_MISSING_SYSFS_SUBPROCESS";
+        const SUBPROCESS_ENV: &str = "LIBSERIAL_MISSING_SYSFS_SUBPROCESS";
         if std::env::var_os(SUBPROCESS_ENV).is_some() {
-            let sys = build_unrestricted_system();
-            let res = nsh_serial::enumerate_ports(&sys);
+            let res = enumerate_ports();
             #[cfg(not(feature = "libudev"))]
             {
                 let err = res.expect_err("missing /sys/class/tty must return a controlled error");
@@ -2238,11 +1901,7 @@ mod unix_pty_tests {
         }
 
         // Control: on normal mounted sysfs, enumeration succeeds cleanly.
-        let sys = build_unrestricted_system();
-        assert!(
-            nsh_serial::enumerate_ports(&sys).is_ok(),
-            "enumerate_ports on normal sysfs should succeed"
-        );
+        assert!(enumerate_ports().is_ok(), "enumerate_ports on normal sysfs should succeed");
 
         // Isolated Linux mount namespace with an empty tmpfs mounted over `/sys` (so `/sys/class/tty`
         // genuinely does not exist in the kernel namespace).
@@ -2284,8 +1943,7 @@ mod unix_pty_tests {
     #[test]
     fn unix_cloned_port_respects_fractional_timeout_and_bounded_flush() {
         let pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(100), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(100));
 
         let mut cloned = conn.clone_port().expect("clone_port");
         let fractional = Duration::from_micros(25_500);
@@ -2332,8 +1990,7 @@ mod unix_pty_tests {
     fn unix_cloned_port_flush_and_queries_survive_primary_close_and_drop_and_reopen_after_clones_drop() {
         for explicit_close in [true, false] {
             let pty = create_kernel_pty();
-            let sys = build_unrestricted_system();
-            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+            let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
 
             let mut cloned = conn.clone_port().expect("clone_port");
             let mut cloned_again = cloned.try_clone().expect("cloned.try_clone");
@@ -2388,7 +2045,7 @@ mod unix_pty_tests {
             drop(cloned_again);
             drop(cloned);
 
-            let mut reopened = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+            let mut reopened = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
             assert!(reopened.is_open());
             reopened.close();
         }
@@ -2414,7 +2071,7 @@ mod unix_pty_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn queued_max_size_direct_reads_do_not_preallocate_buffers() {
-        const SUBPROCESS_ENV: &str = "NSH_SERIAL_QUEUED_READ_MEM_SUBPROCESS";
+        const SUBPROCESS_ENV: &str = "LIBSERIAL_QUEUED_READ_MEM_SUBPROCESS";
         if std::env::var_os(SUBPROCESS_ENV).is_none() {
             let _exclusive = IN_PROCESS_PTY_LOCK.write().unwrap_or_else(|err| err.into_inner());
             let exe = std::env::current_exe().expect("locate test binary");
@@ -2435,8 +2092,7 @@ mod unix_pty_tests {
         }
 
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_secs(5), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_secs(5));
 
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -2490,8 +2146,7 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn direct_read_short_timeouts_preserve_continuous_stream_without_loss_or_duplication() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(2), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(2));
 
         let total_frames = 200u32;
         let mut expected = Vec::with_capacity(total_frames as usize * 4);
@@ -2528,15 +2183,14 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn timeout_range_rejects_duration_max_and_allows_zero_and_u32_max_ms() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
 
-        let err = SerialConnection::open(&pty.slave_path, pty_test_config(Duration::MAX), &sys)
+        let err = SerialConnection::open(&pty.slave_path, pty_test_config(Duration::MAX))
             .err()
             .expect("Duration::MAX must be rejected");
         assert!(matches!(err, SerialError::Range(_)));
 
         // Zero timeout opens cleanly and performs immediate non-blocking I/O.
-        let mut zero_conn = open_pty_connection(&pty.slave_path, Duration::ZERO, &sys);
+        let mut zero_conn = open_pty_connection(&pty.slave_path, Duration::ZERO);
         let empty = zero_conn
             .read_chunk_async(64)
             .await
@@ -2553,8 +2207,7 @@ mod unix_pty_tests {
         zero_conn.close();
 
         // u32::MAX milliseconds timeout opens cleanly and supports flush/read/write without panic.
-        let mut max_conn =
-            open_pty_connection(&pty.slave_path, Duration::from_millis(u64::from(u32::MAX)), &sys);
+        let mut max_conn = open_pty_connection(&pty.slave_path, Duration::from_millis(u64::from(u32::MAX)));
         max_conn.flush().expect("flush succeeds with u32::MAX ms timeout");
         pty.master.write_all(b"M").expect("write M");
         pty.master.flush().expect("flush M");
@@ -2567,8 +2220,7 @@ mod unix_pty_tests {
     #[tokio::test]
     async fn linux_tiocgexcl_remains_set_across_write_read_and_reader_stop_until_close() {
         let mut pty = create_kernel_pty();
-        let sys = build_unrestricted_system();
-        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200), &sys);
+        let mut conn = open_pty_connection(&pty.slave_path, Duration::from_millis(200));
 
         let check_excl = |fd: libc::c_int| -> libc::c_int {
             let mut excl: libc::c_int = -1;
@@ -2636,976 +2288,5 @@ mod unix_pty_tests {
         // After explicit close, exclusivity is released.
         conn.close();
         assert_eq!(check_excl(slave_fd), 0, "TIOCEXCL must clear on close");
-    }
-
-    #[cfg(all(target_os = "linux", feature = "nsh"))]
-    mod linux_js_engine_tests {
-        use std::io::Write;
-        use std::time::{Duration, Instant};
-
-        use nsh_core::access::Access;
-        use nsh_core::element::Posts;
-        use nsh_core::geometry::{Size, px};
-        use nsh_core::{ApproxTextEngine, Core};
-        use nsh_js::{Host, HostOptions};
-
-        use super::{IN_PROCESS_PTY_LOCK, create_kernel_pty};
-
-        struct JsTestHarness {
-            core: Core<ApproxTextEngine>,
-            host: Host,
-        }
-
-        impl JsTestHarness {
-            fn new() -> Self {
-                let posts = Posts::new();
-                let mut core = Core::new(ApproxTextEngine, Size::new(px(400.0), px(300.0)));
-                core.set_posts(posts.clone());
-                core.set_task_runtime(tokio::runtime::Handle::current());
-
-                let host = Host::with_options(HostOptions {
-                    ui_sets: vec![nsh_serial::registry()],
-                    posts,
-                    ..HostOptions::default()
-                })
-                .expect("create nsh-js Host");
-                host.set_system_access(Access::all(), None);
-
-                Self { core, host }
-            }
-
-            fn pump_tasks_only(&mut self) {
-                let taken = self.host.take_ops();
-                for op in taken.ops {
-                    let _ = self.core.apply(op);
-                }
-                self.core.run_component_tasks();
-                let _ = self.core.commit();
-            }
-
-            fn pump_posted_and_events(&mut self) {
-                self.host.run_posted();
-                let mut events = Vec::new();
-                self.core.take_events(&mut events);
-                for event in events {
-                    self.host.deliver(event);
-                }
-                self.host.run_jobs();
-            }
-
-            fn pump_once(&mut self) {
-                self.pump_tasks_only();
-                self.pump_posted_and_events();
-            }
-
-            fn pump_for(&mut self, duration: Duration) {
-                let deadline = Instant::now() + duration;
-                while Instant::now() < deadline {
-                    self.pump_once();
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-
-            fn check_js(&self, expr: &str) -> bool {
-                self.host
-                    .eval_script("assert", expr)
-                    .unwrap_or_else(|err| panic!("JS assertion script failed for `{expr}`: {err}"))
-            }
-        }
-
-        fn open_fd_count() -> usize {
-            std::fs::read_dir("/proc/self/fd")
-                .expect("read /proc/self/fd")
-                .count()
-        }
-
-        #[tokio::test]
-        async fn js_on_data_multi_subscriber_fanout_and_bounded_stop() {
-            let mut pty = create_kernel_pty();
-            let mut harness = JsTestHarness::new();
-
-            let script = format!(
-                r#"
-                import {{ Serial }} from "nsh-serial";
-                const port = Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 200 }});
-                globalThis.port = port;
-                globalThis.a = [];
-                globalThis.b = [];
-                globalThis.stopA = port.onData((chunk) => {{ for (const byte of chunk) globalThis.a.push(byte); }});
-                globalThis.stopB = port.onData((chunk) => {{ for (const byte of chunk) globalThis.b.push(byte); }});
-                "#,
-                path = pty.slave_path
-            );
-            harness.host.eval_source(&script).expect("eval setup script");
-            harness.pump_once();
-            harness.pump_once();
-
-            let frame1: Vec<u8> = (0u8..24).collect();
-            pty.master.write_all(&frame1).expect("write frame1");
-            pty.master.flush().expect("flush frame1");
-
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                harness.pump_once();
-                if harness.check_js("globalThis.a.length === 24 && globalThis.b.length === 24") {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(
-                harness.check_js(
-                    "globalThis.a.length === 24 && globalThis.b.length === 24 && \
-                     globalThis.a.every((v, i) => v === i) && globalThis.b.every((v, i) => v === i)"
-                ),
-                "both JS listeners must receive all 24 ordered bytes"
-            );
-
-            let stop_start = Instant::now();
-            harness
-                .host
-                .eval_script("stop_a", "globalThis.stopA(); true")
-                .expect("call stopA()");
-            assert!(stop_start.elapsed() < Duration::from_millis(500));
-
-            let frame2 = [0x90u8, 0x91, 0x92, 0x93];
-            pty.master.write_all(&frame2).expect("write frame2");
-            pty.master.flush().expect("flush frame2");
-
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                harness.pump_once();
-                if harness.check_js("globalThis.b.length === 28") {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(harness.check_js("globalThis.a.length === 24"));
-            assert!(harness.check_js(
-                "globalThis.b.length === 28 && globalThis.b[24] === 0x90 && globalThis.b[27] === 0x93"
-            ));
-
-            let stop_b_start = Instant::now();
-            harness
-                .host
-                .eval_script("cleanup", "globalThis.stopB(); globalThis.port.close(); true")
-                .expect("cleanup JS port");
-            assert!(stop_b_start.elapsed() < Duration::from_millis(500));
-            harness.pump_once();
-        }
-
-        #[tokio::test]
-        async fn js_async_listener_promise_does_not_deadlock_other_listeners_and_stop_works() {
-            let mut pty = create_kernel_pty();
-            let mut harness = JsTestHarness::new();
-
-            // Part A: Listener 1 awaits a Promise resolved by Listener 2 on the same frame.
-            let script = format!(
-                r#"
-                import {{ Serial }} from "nsh-serial";
-                const port = Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 200 }});
-                globalThis.port = port;
-                let resolveFirst;
-                const pending = new Promise((r) => {{ resolveFirst = r; }});
-                globalThis.firstDone = false;
-                globalThis.secondCount = 0;
-                globalThis.stop1 = port.onData(async () => {{
-                    await pending;
-                    globalThis.firstDone = true;
-                }});
-                globalThis.stop2 = port.onData(() => {{
-                    globalThis.secondCount += 1;
-                    resolveFirst();
-                }});
-                "#,
-                path = pty.slave_path
-            );
-            harness
-                .host
-                .eval_source(&script)
-                .expect("eval async-listener script");
-            harness.pump_once();
-            harness.pump_once();
-
-            pty.master.write_all(b"GO").expect("write GO");
-            pty.master.flush().expect("flush GO");
-
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                harness.pump_once();
-                if harness.check_js("globalThis.firstDone === true && globalThis.secondCount >= 1") {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(
-                harness.check_js("globalThis.firstDone === true && globalThis.secondCount >= 1"),
-                "async listener awaiting second listener must not deadlock"
-            );
-
-            harness
-                .host
-                .eval_script("stop_part_a", "globalThis.stop1(); globalThis.stop2(); true")
-                .expect("stop part A listeners");
-            harness.pump_once();
-
-            // Part B: Listener 1 returns a never-settling Promise; stopping it leaves Listener 2 active.
-            harness
-                .host
-                .eval_script(
-                    "setup_part_b",
-                    r#"
-                    globalThis.stuckCalls = 0;
-                    globalThis.liveBytes = [];
-                    globalThis.stopStuck = globalThis.port.onData(() => {
-                        globalThis.stuckCalls += 1;
-                        return new Promise(() => {});
-                    });
-                    globalThis.stopLive = globalThis.port.onData((chunk) => {
-                        for (const b of chunk) globalThis.liveBytes.push(b);
-                    });
-                    true
-                    "#,
-                )
-                .expect("setup part B");
-            harness.pump_once();
-            harness.pump_once();
-
-            pty.master.write_all(b"A").expect("write A");
-            pty.master.flush().expect("flush A");
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                harness.pump_once();
-                if harness.check_js("globalThis.stuckCalls === 1 && globalThis.liveBytes.length === 1") {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(harness.check_js("globalThis.stuckCalls === 1 && globalThis.liveBytes.length === 1"));
-
-            harness
-                .host
-                .eval_script("stop_stuck", "globalThis.stopStuck(); true")
-                .expect("stop stuck listener");
-            harness.pump_once();
-
-            pty.master.write_all(b"BC").expect("write BC");
-            pty.master.flush().expect("flush BC");
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                harness.pump_once();
-                if harness.check_js("globalThis.liveBytes.length === 3") {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(harness.check_js("globalThis.stuckCalls === 1 && globalThis.liveBytes.length === 3"));
-
-            harness
-                .host
-                .eval_script("cleanup", "globalThis.stopLive(); globalThis.port.close(); true")
-                .expect("cleanup");
-            harness.pump_once();
-        }
-
-        #[tokio::test]
-        async fn js_natural_eof_drains_queued_final_frames_before_closing() {
-            let mut pty = create_kernel_pty();
-            let mut harness = JsTestHarness::new();
-
-            let script = format!(
-                r#"
-                import {{ Serial }} from "nsh-serial";
-                const port = Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 200 }});
-                globalThis.port = port;
-                globalThis.bytes = [];
-                globalThis.stop = port.onData((chunk) => {{
-                    for (const b of chunk) globalThis.bytes.push(b);
-                }});
-                "#,
-                path = pty.slave_path
-            );
-            harness.host.eval_source(&script).expect("eval eof drain script");
-            harness.pump_once();
-            harness.pump_once();
-
-            // Pause JS pumping, send final frame, let background reader enqueue it, then close master.
-            let final_frame = b"FINAL_FRAME_BEFORE_EOF";
-            pty.master.write_all(final_frame).expect("write final frame");
-            pty.master.flush().expect("flush final frame");
-            std::thread::sleep(Duration::from_millis(40));
-
-            // Natural device disconnect while JS pumping is still paused.
-            drop(pty);
-            std::thread::sleep(Duration::from_millis(40));
-
-            // Resume pumping; the already-queued final frame must still be delivered intact.
-            harness.pump_for(Duration::from_millis(150));
-            let expected_str = std::str::from_utf8(final_frame).expect("utf8");
-            assert!(
-                harness.check_js(&format!("String.fromCharCode(...globalThis.bytes) === {expected_str:?}")),
-                "natural EOF must deliver already-queued final frame"
-            );
-
-            harness
-                .host
-                .eval_script("cleanup", "globalThis.port.close(); true")
-                .expect("close port");
-            harness.pump_once();
-        }
-
-        #[tokio::test]
-        async fn js_close_and_stop_suppress_queued_and_posted_on_data_callbacks() {
-            // Case 1: Close while multiple chunks are queued before resuming engine pumping.
-            {
-                let mut pty = create_kernel_pty();
-                let mut harness = JsTestHarness::new();
-
-                let script = format!(
-                    r#"
-                    import {{ Serial }} from "nsh-serial";
-                    const port = Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 200 }});
-                    globalThis.port = port;
-                    globalThis.calls = 0;
-                    globalThis.stop = port.onData((_chunk) => {{ globalThis.calls += 1; }});
-                    "#,
-                    path = pty.slave_path
-                );
-                harness
-                    .host
-                    .eval_source(&script)
-                    .expect("eval close-suppression script");
-                harness.pump_once();
-                harness.pump_once();
-
-                for idx in 0u8..5 {
-                    pty.master.write_all(&[b'A' + idx]).expect("write chunk");
-                    pty.master.flush().expect("flush chunk");
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-
-                harness
-                    .host
-                    .eval_script("close_port", "globalThis.port.close(); true")
-                    .expect("close port from JS");
-
-                harness.pump_for(Duration::from_millis(100));
-                assert!(
-                    harness.check_js("globalThis.calls === 0"),
-                    "close() must suppress all queued onData callbacks"
-                );
-            }
-
-            // Case 2: Call stop() inside the first callback while multiple chunks are already queued.
-            {
-                let mut pty = create_kernel_pty();
-                let mut harness = JsTestHarness::new();
-
-                let script = format!(
-                    r#"
-                    import {{ Serial }} from "nsh-serial";
-                    const port = Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 200 }});
-                    globalThis.port = port;
-                    globalThis.calls = 0;
-                    globalThis.stop = port.onData((_chunk) => {{
-                        globalThis.calls += 1;
-                        globalThis.stop();
-                    }});
-                    "#,
-                    path = pty.slave_path
-                );
-                harness
-                    .host
-                    .eval_source(&script)
-                    .expect("eval stop-in-callback script");
-                harness.pump_once();
-                harness.pump_once();
-
-                for idx in 0u8..5 {
-                    pty.master.write_all(&[b'0' + idx]).expect("write chunk");
-                    pty.master.flush().expect("flush chunk");
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-
-                harness.pump_for(Duration::from_millis(150));
-                assert!(
-                    harness.check_js("globalThis.calls === 1"),
-                    "stop() in first callback must suppress remaining queued chunks"
-                );
-
-                harness
-                    .host
-                    .eval_script("close_port", "globalThis.port.close(); true")
-                    .expect("close port");
-                harness.pump_once();
-            }
-
-            // Case 3: Split pump — callback already posted into `host.posts` BEFORE `stop()` / `close()`.
-            for action in ["globalThis.stop(); true", "globalThis.port.close(); true"] {
-                let mut pty = create_kernel_pty();
-                let mut harness = JsTestHarness::new();
-
-                let script = format!(
-                    r#"
-                    import {{ Serial }} from "nsh-serial";
-                    const port = Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 200 }});
-                    globalThis.port = port;
-                    globalThis.calls = 0;
-                    globalThis.stop = port.onData((_chunk) => {{ globalThis.calls += 1; }});
-                    "#,
-                    path = pty.slave_path
-                );
-                harness.host.eval_source(&script).expect("eval split-pump script");
-                harness.pump_once();
-                harness.pump_once();
-
-                pty.master.write_all(b"POSTED").expect("write POSTED");
-                pty.master.flush().expect("flush POSTED");
-                std::thread::sleep(Duration::from_millis(30));
-
-                // Poll tasks so `call_async` queues the JsCall into `host.posts`, without running `run_posted()`.
-                harness.pump_tasks_only();
-                assert!(
-                    harness.host.has_posted(),
-                    "callback must already be queued in host.posts before {action}"
-                );
-
-                // Cancel BEFORE `run_posted()` runs.
-                harness.host.eval_script("cancel_posted", action).expect("cancel");
-                harness.pump_posted_and_events();
-                harness.pump_for(Duration::from_millis(50));
-
-                assert!(
-                    harness.check_js("globalThis.calls === 0"),
-                    "already-posted callback must not fire after `{action}`"
-                );
-                harness
-                    .host
-                    .eval_script("cleanup", "globalThis.port.close(); true")
-                    .expect("cleanup");
-                harness.pump_once();
-            }
-
-            // Case 4: Cross-port close in the SAME `run_posted` batch + EBUSY on `port.read()`.
-            {
-                let mut pty_a = create_kernel_pty();
-                let mut pty_b = create_kernel_pty();
-                let mut harness = JsTestHarness::new();
-
-                let script = format!(
-                    r#"
-                    import {{ Serial }} from "nsh-serial";
-                    globalThis.portA = Serial.open({path_a:?}, {{ baudRate: 115200, timeoutMs: 200 }});
-                    globalThis.portB = Serial.open({path_b:?}, {{ baudRate: 115200, timeoutMs: 200 }});
-                    globalThis.callsA = 0;
-                    globalThis.callsB = 0;
-                    globalThis.busyCode = null;
-                    portA.onData((_chunk) => {{
-                        globalThis.callsA += 1;
-                        globalThis.portB.close();
-                    }});
-                    portB.onData((_chunk) => {{
-                        globalThis.callsB += 1;
-                    }});
-                    portA.read(64).then(
-                        (v) => {{ globalThis.busyCode = "UNEXPECTED_OK:" + JSON.stringify(v); }},
-                        (err) => {{ globalThis.busyCode = err?.code ?? String(err); }},
-                    );
-                    "#,
-                    path_a = pty_a.slave_path,
-                    path_b = pty_b.slave_path,
-                );
-                harness.host.eval_source(&script).expect("eval cross-port script");
-
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < deadline {
-                    harness.pump_once();
-                    if harness.check_js("globalThis.busyCode !== null") {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                assert!(
-                    harness.check_js(
-                        "if (globalThis.busyCode !== 'EBUSY') throw new Error('unexpected busyCode: ' + String(globalThis.busyCode)); true"
-                    ),
-                    "port.read() during active onData must reject with EBUSY"
-                );
-
-                // Write to portA first, then portB, and pump tasks so BOTH are queued in the same `run_posted()` batch.
-                pty_a.master.write_all(b"A").expect("write A");
-                pty_a.master.flush().expect("flush A");
-                std::thread::sleep(Duration::from_millis(20));
-                harness.pump_tasks_only();
-
-                pty_b.master.write_all(b"B").expect("write B");
-                pty_b.master.flush().expect("flush B");
-                std::thread::sleep(Duration::from_millis(20));
-                harness.pump_tasks_only();
-
-                // Execute the single combined `run_posted()` batch: portA runs first and closes portB.
-                harness.pump_posted_and_events();
-                harness.pump_for(Duration::from_millis(80));
-
-                assert!(
-                    harness.check_js("globalThis.callsA === 1 && globalThis.callsB === 0"),
-                    "closing portB inside portA's callback must suppress portB's already-queued callback"
-                );
-
-                harness
-                    .host
-                    .eval_script("cleanup", "globalThis.portA.close(); globalThis.portB.close(); true")
-                    .expect("cleanup");
-                harness.pump_once();
-            }
-        }
-
-        #[tokio::test]
-        async fn js_idle_on_data_does_not_keep_async_calls_pending_and_active_read_does() {
-            let mut pty = create_kernel_pty();
-            let mut harness = JsTestHarness::new();
-
-            let script = format!(
-                r#"
-                import {{ Serial }} from "nsh-serial";
-                globalThis.port = Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 250 }});
-                globalThis.got = [];
-                globalThis.stop = globalThis.port.onData((chunk) => {{
-                    for (const b of chunk) globalThis.got.push(b);
-                }});
-                "#,
-                path = pty.slave_path
-            );
-            harness.host.eval_source(&script).expect("eval idle check script");
-            harness.pump_once();
-            harness.pump_once();
-
-            assert!(
-                !harness.core.async_calls_pending(),
-                "idle onData listener must not keep core.async_calls_pending() true"
-            );
-
-            // Confirm listener still actively receives data while idle flag is false.
-            pty.master.write_all(b"IDLE_OK").expect("write IDLE_OK");
-            pty.master.flush().expect("flush IDLE_OK");
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                harness.pump_once();
-                if harness.check_js("globalThis.got.length === 7") {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(harness.check_js("String.fromCharCode(...globalThis.got) === 'IDLE_OK'"));
-            assert!(!harness.core.async_calls_pending());
-
-            // Stop onData and start an unfinished direct read(): MUST count as async_calls_pending.
-            harness
-                .host
-                .eval_script(
-                    "start_read",
-                    r#"
-                    globalThis.stop();
-                    globalThis.readDone = false;
-                    globalThis.port.read(64).then(() => { globalThis.readDone = true; });
-                    true
-                    "#,
-                )
-                .expect("start read");
-            harness.pump_once();
-            assert!(
-                harness.core.async_calls_pending(),
-                "unfinished port.read() must count as async_calls_pending"
-            );
-
-            // Let the 250ms read time out and verify async_calls_pending returns to false.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                harness.pump_once();
-                if harness.check_js("globalThis.readDone === true") {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(harness.check_js("globalThis.readDone === true"));
-            assert!(!harness.core.async_calls_pending());
-
-            harness
-                .host
-                .eval_script("cleanup", "globalThis.port.close(); true")
-                .expect("cleanup");
-            harness.pump_once();
-        }
-
-        #[tokio::test]
-        async fn js_repeated_open_on_data_close_without_calling_stop_does_not_leak_fds() {
-            const SUBPROCESS_ENV: &str = "NSH_SERIAL_FD_LEAK_SUBPROCESS";
-            if std::env::var_os(SUBPROCESS_ENV).is_none() {
-                let _exclusive = IN_PROCESS_PTY_LOCK.write().unwrap_or_else(|err| err.into_inner());
-                let exe = std::env::current_exe().expect("locate test binary");
-                let output = std::process::Command::new(exe)
-                    .arg("--exact")
-                    .arg("unix_pty_tests::linux_js_engine_tests::js_repeated_open_on_data_close_without_calling_stop_does_not_leak_fds")
-                    .arg("--nocapture")
-                    .env(SUBPROCESS_ENV, "1")
-                    .output()
-                    .expect("spawn isolated fd-leak test subprocess");
-                assert!(
-                    output.status.success(),
-                    "isolated fd-leak subprocess failed:\nstdout:\n{}\nstderr:\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr),
-                );
-                return;
-            }
-
-            let pty = create_kernel_pty();
-            let mut harness = JsTestHarness::new();
-
-            let cycle_js = format!(
-                r#"
-                (function() {{
-                    const port = globalThis.Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 100 }});
-                    const stop = port.onData(() => {{}});
-                    // Intentionally retain stop handle in an array simulating a long-lived owner,
-                    // without calling stop(), and close + drop the port.
-                    globalThis.stops.push(stop);
-                    port.close();
-                }})();
-                true
-                "#,
-                path = pty.slave_path
-            );
-            harness
-                .host
-                .eval_source(
-                    r#"
-                    import { Serial } from "nsh-serial";
-                    globalThis.Serial = Serial;
-                    globalThis.stops = [];
-                    "#,
-                )
-                .expect("import Serial");
-            harness.pump_once();
-
-            for _ in 0..3 {
-                harness.host.eval_script("warmup", &cycle_js).expect("warmup");
-                harness.pump_once();
-                harness.pump_once();
-            }
-            harness.host.collect_garbage();
-            harness.pump_once();
-            let baseline_fds = open_fd_count();
-
-            for _ in 0..60 {
-                harness.host.eval_script("cycle", &cycle_js).expect("cycle");
-                harness.pump_once();
-                harness.pump_once();
-            }
-            harness.host.collect_garbage();
-            harness.pump_once();
-
-            let after_fds = open_fd_count();
-            assert!(
-                after_fds <= baseline_fds,
-                "fd count leaked across 60 open/onData/close cycles in isolated process: baseline={baseline_fds}, after={after_fds}"
-            );
-        }
-
-        #[tokio::test]
-        async fn js_close_after_eof_and_overflow_wakes_pending_promise_listener() {
-            const SUBPROCESS_ENV: &str = "NSH_SERIAL_TASK_TEARDOWN_SUBPROCESS";
-            if std::env::var_os(SUBPROCESS_ENV).is_none() {
-                let _exclusive = IN_PROCESS_PTY_LOCK.write().unwrap_or_else(|err| err.into_inner());
-                let exe = std::env::current_exe().expect("locate test binary");
-                let output = std::process::Command::new(exe)
-                    .arg("--exact")
-                    .arg("unix_pty_tests::linux_js_engine_tests::js_close_after_eof_and_overflow_wakes_pending_promise_listener")
-                    .arg("--nocapture")
-                    .env(SUBPROCESS_ENV, "1")
-                    .output()
-                    .expect("spawn isolated task-teardown test subprocess");
-                assert!(
-                    output.status.success(),
-                    "isolated task-teardown subprocess failed:\nstdout:\n{}\nstderr:\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr),
-                );
-                return;
-            }
-
-            // Part A: Natural EOF removes subscriber from `hub.subscribers`, then `port.close()` must
-            // still wake the listener task awaiting a globally retained pending Promise.
-            {
-                let mut pty = create_kernel_pty();
-                let mut harness = JsTestHarness::new();
-
-                let script = format!(
-                    r#"
-                    import {{ Serial }} from "nsh-serial";
-                    globalThis.port = Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 200 }});
-                    globalThis.retained = [];
-                    globalThis.calls = 0;
-                    globalThis.port.onData(() => {{
-                        globalThis.calls += 1;
-                        const p = new Promise(() => {{}});
-                        globalThis.retained.push(p);
-                        return p;
-                    }});
-                    "#,
-                    path = pty.slave_path
-                );
-                harness.host.eval_source(&script).expect("eval eof-close script");
-                harness.pump_once();
-                harness.pump_once();
-                assert_eq!(nsh_serial::active_on_data_task_count(), 1);
-
-                pty.master.write_all(b"FIRST").expect("write FIRST");
-                pty.master.flush().expect("flush FIRST");
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < deadline {
-                    harness.pump_once();
-                    if harness.check_js("globalThis.calls === 1") {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                assert!(harness.check_js("globalThis.calls === 1"));
-
-                // Trigger natural EOF while the listener task is suspended awaiting the pending Promise.
-                drop(pty);
-                std::thread::sleep(Duration::from_millis(40));
-                harness.pump_for(Duration::from_millis(40));
-                assert_eq!(
-                    nsh_serial::active_on_data_task_count(),
-                    1,
-                    "listener task is still awaiting the pending Promise before close()"
-                );
-
-                // Explicit close() WITHOUT stop() must wake and terminate the listener task immediately.
-                harness
-                    .host
-                    .eval_script("close_after_eof", "globalThis.port.close(); true")
-                    .expect("close port after EOF");
-                harness.pump_for(Duration::from_millis(50));
-                assert_eq!(
-                    nsh_serial::active_on_data_task_count(),
-                    0,
-                    "close() after EOF must wake and terminate listener task stuck on pending Promise"
-                );
-            }
-
-            // Part B: Subscriber queue overflow immediately marks the evicted subscriber cancelled
-            // and wakes its pending-Promise listener task while the port remains open, without
-            // disrupting a healthy sibling listener on the same port.
-            {
-                let mut pty = create_kernel_pty();
-                let mut harness = JsTestHarness::new();
-
-                let script = format!(
-                    r#"
-                    import {{ Serial }} from "nsh-serial";
-                    globalThis.port = Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 200 }});
-                    globalThis.retained = [];
-                    globalThis.stuckCalls = 0;
-                    globalThis.healthyBytes = [];
-                    // Intentionally discard the Stop handle for the stuck listener.
-                    globalThis.port.onData(() => {{
-                        globalThis.stuckCalls += 1;
-                        const p = new Promise(() => {{}});
-                        globalThis.retained.push(p);
-                        return p;
-                    }});
-                    globalThis.stopHealthy = globalThis.port.onData((chunk) => {{
-                        for (const b of chunk) globalThis.healthyBytes.push(b);
-                    }});
-                    "#,
-                    path = pty.slave_path
-                );
-                harness
-                    .host
-                    .eval_source(&script)
-                    .expect("eval overflow-eviction script");
-                harness.pump_once();
-                harness.pump_once();
-                assert_eq!(nsh_serial::active_on_data_task_count(), 2);
-
-                pty.master.write_all(b"B").expect("write B");
-                pty.master.flush().expect("flush B");
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < deadline {
-                    harness.pump_once();
-                    if harness.check_js("globalThis.stuckCalls === 1 && globalThis.healthyBytes.length === 1")
-                    {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                assert!(
-                    harness.check_js("globalThis.stuckCalls === 1 && globalThis.healthyBytes.length === 1")
-                );
-
-                // Overflow the stuck subscriber's bounded queue while keeping the port open.
-                let mut overflow_written = 0usize;
-                for idx in 0..(nsh_serial::MAX_SUBSCRIBER_QUEUED_CHUNKS + 200) {
-                    let b = [(idx & 0xff) as u8];
-                    pty.master.write_all(&b).expect("write overflow byte");
-                    pty.master.flush().expect("flush overflow byte");
-                    overflow_written += 1;
-                    harness.pump_once();
-                    if nsh_serial::active_on_data_task_count() == 1 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-
-                // Stuck listener task must exit promptly upon overflow eviction WITHOUT calling close(),
-                // and the healthy sibling must receive every pre-post byte without loss.
-                let expected_pre_len = 1 + overflow_written;
-                let pre_len_check = format!("globalThis.healthyBytes.length === {expected_pre_len}");
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < deadline {
-                    harness.pump_once();
-                    if nsh_serial::active_on_data_task_count() == 1 && harness.check_js(&pre_len_check) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                assert_eq!(
-                    nsh_serial::active_on_data_task_count(),
-                    1,
-                    "overflow-evicted stuck listener task must exit while port remains open"
-                );
-                assert!(
-                    harness.check_js(&pre_len_check),
-                    "healthy sibling must drain all pre-post bytes without loss"
-                );
-
-                // Healthy sibling listener must continue receiving subsequent bytes while port stays open.
-                let before_len_expr = "globalThis.beforeLen = globalThis.healthyBytes.length; true";
-                assert!(harness.check_js(before_len_expr));
-                pty.master.write_all(b"HEALTHY_POST").expect("write HEALTHY_POST");
-                pty.master.flush().expect("flush HEALTHY_POST");
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < deadline {
-                    harness.pump_once();
-                    if harness.check_js(
-                        "String.fromCharCode(...globalThis.healthyBytes.slice(globalThis.beforeLen)) === 'HEALTHY_POST'",
-                    ) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                assert!(harness.check_js(
-                    "String.fromCharCode(...globalThis.healthyBytes.slice(globalThis.beforeLen)) === 'HEALTHY_POST'"
-                ));
-
-                harness
-                    .host
-                    .eval_script(
-                        "cleanup_overflow",
-                        "globalThis.stopHealthy(); globalThis.port.close(); true",
-                    )
-                    .expect("cleanup overflow test");
-                harness.pump_for(Duration::from_millis(50));
-                assert_eq!(nsh_serial::active_on_data_task_count(), 0);
-            }
-        }
-
-        #[test]
-        fn js_close_wakes_queued_read_and_write_on_saturated_blocking_pool() {
-            use std::io::Read as _;
-            use std::os::fd::AsRawFd as _;
-
-            use super::set_fd_nonblocking;
-
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .max_blocking_threads(1)
-                .enable_time()
-                .build()
-                .expect("build single-blocking-thread runtime");
-
-            rt.block_on(async {
-                let mut pty = create_kernel_pty();
-                set_fd_nonblocking(pty.master.as_raw_fd());
-                let mut harness = JsTestHarness::new();
-
-                // Occupy the sole Tokio blocking thread and keep it occupied while closing.
-                let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-                let hog = tokio::task::spawn_blocking(move || {
-                    let _ = entered_tx.send(());
-                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                });
-                entered_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("hog entered sole blocking worker");
-
-                let script = format!(
-                    r#"
-                    import {{ Serial }} from "nsh-serial";
-                    globalThis.port = Serial.open({path:?}, {{ baudRate: 115200, timeoutMs: 60000 }});
-                    globalThis.readErr = null;
-                    globalThis.writeErr = null;
-                    globalThis.port.read(64).then(
-                        () => {{ globalThis.readErr = "UNEXPECTED_OK"; }},
-                        (err) => {{ globalThis.readErr = err.code ?? String(err); }}
-                    );
-                    globalThis.port.write(new Uint8Array([0x51, 0x52, 0x53, 0x54])).then(
-                        () => {{ globalThis.writeErr = "UNEXPECTED_OK"; }},
-                        (err) => {{ globalThis.writeErr = err.code ?? String(err); }}
-                    );
-                    "#,
-                    path = pty.slave_path
-                );
-                harness
-                    .host
-                    .eval_source(&script)
-                    .expect("eval queued read/write script");
-                harness.pump_once();
-                harness.pump_once();
-
-                // Close the port while the sole blocking worker remains hogged.
-                let close_start = Instant::now();
-                harness
-                    .host
-                    .eval_script("close_queued", "globalThis.port.close(); true")
-                    .expect("close port while read/write queued");
-
-                let deadline = Instant::now() + Duration::from_millis(500);
-                while Instant::now() < deadline {
-                    harness.pump_once();
-                    if harness.check_js(
-                        "globalThis.readErr === 'ERR_SERIAL_CLOSED' && globalThis.writeErr === 'ERR_SERIAL_CLOSED'",
-                    ) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                assert!(
-                    close_start.elapsed() < Duration::from_millis(500),
-                    "close() took too long to settle queued read/write: {:?}",
-                    close_start.elapsed()
-                );
-                assert!(
-                    harness.check_js(
-                        "globalThis.readErr === 'ERR_SERIAL_CLOSED' && globalThis.writeErr === 'ERR_SERIAL_CLOSED'"
-                    ),
-                    "queued JS read/write did not reject with ERR_SERIAL_CLOSED promptly"
-                );
-
-                // Release the hogged blocking thread and verify zero late bytes reach the PTY master.
-                release_tx.send(()).expect("release hog");
-                hog.await.expect("join hog");
-                tokio::time::sleep(Duration::from_millis(40)).await;
-
-                let mut buf = [0u8; 32];
-                match pty.master.read(&mut buf) {
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {},
-                    Ok(0) => {},
-                    Ok(n) => panic!("closed queued write leaked {n} late bytes: {:?}", &buf[..n]),
-                    Err(err) => panic!("unexpected master read error: {err}"),
-                }
-            });
-        }
     }
 }
